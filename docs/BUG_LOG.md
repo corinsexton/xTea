@@ -15,6 +15,8 @@ view them with `git show master:<path>`.
 
 Newest first.
 
+- **2026-12-11** (branch `b19-td-somatic-right-clip`): B19 fixed, the somatic control
+  check now reads a right clip from the last CIGAR op (`b66a9be`).
 - **2026-11-25: v2.0.2** released (tag `v2.0.2`): the SMaHT P25 (Zofia) fixes below since
   v2.0.1 (Z5, Z3a, Z2, B18/Z4b) and the structural transduction decoy test back to default OFF.
 - **2026-11-25** (branch `z-combined`): fixes for the bugs Zofia found on SMaHT P25 donors
@@ -85,6 +87,7 @@ Newest first.
 | B16 | Low-MAPQ clip filter counts supplementary alignments | `xtea/x_clip_disc_filter.py:148-157` | With `bwa mem -Y` input, true insertions dropped at the rate of false ones | `2bc904d` |
 | B17 | BAM and CRAM give different output | `xtea/x_orphan_transduction.py:993-1027`; `xtea/x_gvcf.py:48-49,58` | 5 extra L1 calls on HG002 30x WGS as CRAM; `##reference` line differs; mate-in-repeat counts can drop at random (xTea2 scanner only) | `9e45d4f` |
 | B18 | Local transduction-source exclusion shorter than the flank | `xtea/global_values.py` (`MIN_POLYMORPHIC_SOURCE_DIST=1000`); used in `xtea/x_transduction.py` | A site's own flank, or a reference SVA copy 1–3 kb away, called as its transduction source | `9a6ccc9` |
+| B19 | Somatic control check slices a right clip by the first CIGAR op | `xtea/x_orphan_transduction.py:1359` | Control polyT right clips missed (and aligned polyT runs counted) in the somatic filter | `b66a9be` |
 
 ## Fixed bugs
 
@@ -423,6 +426,21 @@ have. This is the only entry in this log that is not entirely a master bug.
 - **Detail:** `/n/scratch/users/c/cos689/xtea2_review/v2.0.1_8set/score/` (`z4b.*`; the
   `z4off.*` and `combined.*` files hold the decoy default and the combined run). Scratch, not
   kept.
+
+### B19. Somatic control check slices a right clip by the first CIGAR op
+
+- **Found by:** the auto-optimize unit-test pass (2026-12-11).
+- **Mechanism:** `XOrphanTransduction.check_features_for_one_site` took a right clip as
+  `query_seq[-1 * l_cigar[0][1]:]`, the length of the *first* CIGAR operation. For an `80M20S`
+  read that is the last 80 bases, so the polyA/T check (first `CK_POLYA_SEQ_MAX` bases) read
+  aligned sequence, not the clip. Reads whose two soft clips have equal length were unaffected.
+  The two copies of this block in the same file already used `l_cigar[-1]`.
+- **Effect:** somatic step only (`x_somatic_calling.py`, the control-sample check): a control
+  with polyT right clips at a site was not seen, so a germline orphan/sibling transduction could
+  stay in the somatic calls; a polyT run in the aligned part could deny a site. Germline calls
+  are unchanged. Not yet measured on somatic data.
+- **Fix:** slice by `l_cigar[-1][1]` (`b66a9be`).
+- **Test:** `tests/test_td_somatic_right_clip.py` (both cases fail on the old code).
 
 ## Open issues
 

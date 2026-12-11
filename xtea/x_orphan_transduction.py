@@ -1356,7 +1356,7 @@ class XOrphanTransduction(XTransduction):
                         clip_pos += lenth
                 if abs(clip_pos - insertion_pos) < global_values.NEARBY_CLIP:
                     n_rclip += 1
-                    clipped_seq = query_seq[-1 * l_cigar[0][1]:]
+                    clipped_seq = query_seq[-1 * l_cigar[-1][1]:]
                     s_polyA_chk = clipped_seq
                     if len(clipped_seq) > global_values.CK_POLYA_SEQ_MAX:
                         s_polyA_chk = clipped_seq[:global_values.CK_POLYA_SEQ_MAX]
