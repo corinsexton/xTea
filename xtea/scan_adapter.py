@@ -68,7 +68,8 @@ def out_to_bed(out_path, bed_path, extnd):
 def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
                      threads=8, bwa=None, region=None, logfh=None,
                      disc_pos_out=None, disc_threshold=None, bed_by_family=None,
-                     bwa_threads=None, clip_sites_out=None, mosaic_polya=False):
+                     bwa_threads=None, clip_sites_out=None, mosaic_polya=False,
+                     realign_min_clip=None):
     """Run one xtea-scan pass: clip-detect + concurrent realign to all families.
 
     cns_by_family: {"LINE1": path, "ALU": path, "SVA": path} (any subset).
@@ -86,6 +87,13 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
     the A2 disc adapter -- so all BAM reading happens in this one scan. Set a low
     disc_threshold so the stream is a superset of what master's 100 kb same-chrom
     test counts (the adapter re-applies the exact threshold).
+
+    realign_min_clip (germline only): realign only the clip reads at positions holding at
+    least this many clipped reads. write_clip_candidate_list(min_clip=N) keeps a position only
+    if one family realigned >= N distinct reads there, which a position with fewer than N
+    clipped reads cannot reach, so its output is unchanged; the realign-out simply loses the
+    rows that list would drop. Leave it None whenever another reader wants every row (the
+    mosaic tally reads the realign-out at any count).
     """
     if bwa_threads is None:
         bwa_threads = threads
@@ -118,6 +126,8 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
         cmd += ["--clip-sites", str(clip_sites_out)]
     if mosaic_polya:
         cmd += ["--mosaic-polya"]
+    if realign_min_clip is not None and realign_min_clip > 1:
+        cmd += ["--realign-min-clip", str(int(realign_min_clip))]
     if bwa:
         cmd += ["--bwa", str(bwa)]
     if region:

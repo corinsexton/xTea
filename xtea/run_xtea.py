@@ -2160,12 +2160,19 @@ def main():
             log(f"mate-in-rep union families: {sorted(opt._mate_in_rep_fams)}")
             log(f"=== xtea-scan single pass (clip+realign {list(cns_by_family)}"
                 f"+disc-pos+mate-in-rep) ===")
+            # Germline: skip realigning clip reads at positions that cannot reach
+            # --scan-min-clip (see run_scan_realign). Not under --mosaic, whose adapter reads
+            # the realign-out polyA counts at every position.
+            realign_min_clip = (None if getattr(opt, "mosaic", False) or not opt.scan_clip
+                                else opt.scan_min_clip)
             scan_outputs = [realign_tsv, disc_pos_out] + \
                 ([clip_sites_out] if getattr(opt, "mosaic", False) else [])
             scan_fp = _fingerprint([
                 "scan_pass", cfg["input"], cfg["reference"], sorted(cns_by_family.items()),
                 sorted(bed_by_family.items()), opt.scan_disc_threshold,
-                getattr(opt, "mosaic", False), _binary_stamp(scan_bin)])
+                getattr(opt, "mosaic", False), _binary_stamp(scan_bin)] +
+                ([] if realign_min_clip is None or realign_min_clip <= 1
+                 else [("realign_min_clip", realign_min_clip)]))
             if getattr(opt, "resume", False) and \
                     (phase_is_done(sample_root, "scan_pass", scan_fp, scan_outputs) or
                      adopt_existing_phase(sample_root, "scan_pass", scan_fp, scan_outputs,
@@ -2181,7 +2188,8 @@ def main():
                         disc_threshold=opt.scan_disc_threshold,
                         bed_by_family=bed_by_family,
                         clip_sites_out=(clip_sites_out if getattr(opt, "mosaic", False) else None),
-                        mosaic_polya=getattr(opt, "mosaic", False))
+                        mosaic_polya=getattr(opt, "mosaic", False),
+                        realign_min_clip=realign_min_clip)
                 mark_phase_done(sample_root, "scan_pass", scan_fp, scan_outputs)
 
             # insert-size params (read length, mean IS, std) + coverage-derived disc
