@@ -8,11 +8,26 @@
 #3. get the read length
 
 import os
+import json
 import pysam
 import random
 from x_alignments import *
 from multiprocessing import Pool
 from x_reference import *
+
+# Environment variable naming a basic-info file computed earlier in the same run, with the inputs
+# it was computed from; set by export_precomputed, read by X_BasicInfo._load_precomputed.
+PRECOMPUTED_ENV = "XTEA_BASIC_INFO_PRECOMPUTED"
+
+
+def export_precomputed(sf_basic_info, sf_bam_list, sf_ref, search_win):
+    """Let later steps (child processes inherit the environment) read sf_basic_info instead of
+    recomputing it, for the same BAM list, reference, search window and seed setting."""
+    os.environ[PRECOMPUTED_ENV] = json.dumps({
+        "path": os.path.abspath(sf_basic_info), "bam_list": os.path.abspath(sf_bam_list),
+        "ref": sf_ref, "search_win": search_win,
+        "seed": os.environ.get("XTEA_BASIC_INFO_SEED")})
+
 
 def unwrap_self_collect_basic_info_for_site(arg, **kwarg):
     return X_BasicInfo._collect_basic_info_one_site(*arg, **kwarg)
@@ -44,7 +59,13 @@ class X_BasicInfo():
                 m_info=m_tmp_info
                 b_gnrt=False
         if b_gnrt==True:
-            m_info=self.collect_dump_basic_info_samples(sf_bam_list, sf_ref, search_win)
+            m_pre, sf_pre = self._load_precomputed(sf_bam_list, sf_ref, search_win)
+            if m_pre:
+                m_info = m_pre
+                if os.path.abspath(sf_basic_info) != sf_pre:
+                    self.dump_basic_info_to_file(m_info, sf_basic_info)
+            else:
+                m_info=self.collect_dump_basic_info_samples(sf_bam_list, sf_ref, search_win)
         for s_bam in m_info:
             f_cov += m_info[s_bam][0]
             rlth += m_info[s_bam][1]
@@ -54,6 +75,37 @@ class X_BasicInfo():
         if n_sample==0:
             return (0,0,0,0)
         return (f_cov, rlth / n_sample, mean_is / n_sample, std_var / n_sample)
+
+    # The values a run's driver already computed for the same BAM list, reference and search
+    # window (see export_precomputed). The sites are drawn with a fixed seed and the sums are
+    # serial, so a recompute in a later step gives the same numbers; reading them back saves
+    # that recompute. Used only when every input matches; otherwise returns (None, None).
+    def _load_precomputed(self, sf_bam_list, sf_ref, search_win):
+        s_spec = os.environ.get(PRECOMPUTED_ENV)
+        if not s_spec:
+            return None, None
+        try:
+            spec = json.loads(s_spec)
+            s_seed = os.environ.get("XTEA_BASIC_INFO_SEED")
+            if s_seed is not None:
+                int(s_seed)  # an unseeded (nondeterministic) draw is never reused
+            if spec["search_win"] != search_win or spec["ref"] != sf_ref or \
+                    spec["seed"] != os.environ.get("XTEA_BASIC_INFO_SEED"):
+                return None, None
+            l_bams = []
+            with open(sf_bam_list) as fin_bams:
+                for line in fin_bams:
+                    fields = line.split()
+                    if fields and fields[0] not in l_bams:
+                        l_bams.append(fields[0])
+            if os.path.abspath(sf_bam_list) != spec["bam_list"]:
+                return None, None
+            m_info = self.load_basic_info_from_file(spec["path"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, None
+        if len(m_info) == 0 or list(m_info.keys()) != l_bams:
+            return None, None
+        return m_info, spec["path"]
 
     def collect_dump_basic_info_samples(self, sf_bam_list, sf_ref, search_win):
         m_sample_info=self.collect_basic_info_samples(sf_bam_list, sf_ref, search_win)

@@ -2199,7 +2199,12 @@ def main():
             from x_parameter import Parameters
             xbi = X_BasicInfo(str(sample_root / "tmp_basic") + "/", opt.cores, cfg["reference"])
             Path(str(sample_root / "tmp_basic")).mkdir(parents=True, exist_ok=True)
+            from x_basic_info import export_precomputed, PRECOMPUTED_ENV
+            os.environ.pop(PRECOMPUTED_ENV, None)
             rcd = xbi.get_cov_is_rlth(bam_list, cfg["reference"], 500, True)
+            # The per-type steps (cns_filter, transduction, sibling) ask for the same values
+            # with the same inputs; let them read this file rather than sample the BAM again.
+            export_precomputed(basic_info_path(sample_root), bam_list, cfg["reference"], 500)
             f_cov, rlth, mean_is, std_var = rcd[0], rcd[1], rcd[2], rcd[3]
             # Purity scaling MUST be applied before the table lookup, exactly as
             # x_TEA_main.py:automatic_gnrt_parameters does (f_cov *= f_purity when
