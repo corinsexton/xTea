@@ -28,6 +28,9 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <atomic>
+#include <memory>
+#include <thread>
 #include <unistd.h>
 
 #include "htslib/sam.h"
@@ -489,6 +492,63 @@ struct CnsTypeJob {
     Candidates cand;
 };
 
+// Work sharing for emit_cns_multi's two fetch passes. The fetch plan is cut into contiguous
+// chunks of nearly equal region count, many more chunks than threads, and each worker thread
+// takes the next unclaimed chunk when it finishes one, through one open BAM handle per thread.
+// Candidate windows differ widely in depth, and dense stretches of a contig sit next to each
+// other in the plan, so equal static blocks left most threads idle while one read the dense
+// block. Each chunk keeps its own output and outputs are merged in chunk order, which is plan
+// order, so the result does not depend on which thread ran which chunk.
+constexpr size_t kCnsChunksPerThread = 256;
+inline size_t cns_chunk_count(size_t n_regions, int nthreads) {
+    return std::max<size_t>(1, std::min(n_regions, (size_t)nthreads * kCnsChunksPerThread));
+}
+// Longest span one fetch region may cover; a longer merged region is cut into consecutive
+// pieces so that it is not one indivisible piece of work.
+constexpr long kCnsMaxRegionSpan = 250000;
+
+// Run body(c) for every chunk c in [0, nchunks) on nthreads threads, each claiming chunks in turn.
+// make_state() is called once per thread (an open BAM handle); body gets that state.
+template <class MakeState, class Body>
+inline void cns_run_chunks(int nthreads, size_t nchunks, MakeState make_state, Body body) {
+    std::atomic<size_t> next_chunk{0};
+    auto worker = [&]() {
+        auto st = make_state();
+        for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) body(*st, c);
+    };
+    std::vector<std::thread> th;
+    for (int t = 1; t < nthreads; ++t) th.emplace_back(worker);
+    worker();
+    for (auto& t : th) t.join();
+}
+
+// One open BAM (file, header, index, record buffer) for one worker thread.
+struct CnsBamReader {
+    samFile* fp = nullptr;
+    sam_hdr_t* hdr = nullptr;
+    hts_idx_t* idx = nullptr;
+    bam1_t* b = nullptr;
+    CnsBamReader(const std::string& bam, const std::string& reference) {
+        fp = sam_open(bam.c_str(), "r");
+        if (!fp) return;
+        if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
+        hdr = sam_hdr_read(fp);
+        if (!hdr) return;
+        idx = sam_index_load(fp, bam.c_str());
+        if (!idx) return;
+        b = bam_init1();
+    }
+    bool ok() const { return b != nullptr; }
+    ~CnsBamReader() {
+        if (b) bam_destroy1(b);
+        if (idx) hts_idx_destroy(idx);
+        if (hdr) sam_hdr_destroy(hdr);
+        if (fp) sam_close(fp);
+    }
+    CnsBamReader(const CnsBamReader&) = delete;
+    CnsBamReader& operator=(const CnsBamReader&) = delete;
+};
+
 inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::string& reference,
                            std::vector<CnsTypeJob>& jobs, long extnd, int sample_id,
                            const std::string& bwa_bin, int bwa_threads,
@@ -543,7 +603,15 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
         for (size_t i = 0; i < v.size(); ) {
             long b = std::max(0L, v[i] - extnd), e = v[i] + extnd;
             while (++i < v.size() && (v[i] - extnd) <= e) e = std::max(e, v[i] + extnd);
-            fetch.push_back({kv.first, b, e, prev_end});
+            // A region longer than kCnsMaxRegionSpan becomes consecutive pieces. The first keeps
+            // own_from; each later piece gets own_from = its own beg, so a read still belongs to
+            // exactly one piece, and walking the pieces in order yields the reads in the order the
+            // whole region would.
+            for (long pb = b; ; pb += kCnsMaxRegionSpan) {
+                const long pe = std::min(e, pb + kCnsMaxRegionSpan);
+                fetch.push_back({kv.first, pb, pe, pb == b ? prev_end : pb});
+                if (pe >= e) break;
+            }
             prev_end = e;
         }
     }
@@ -575,21 +643,17 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
             std::map<std::pair<std::string,long>, long> lowq;
             bool ok = true;
         };
-        std::vector<std::future<Part>> futs;
-        for (int ti = 0; ti < nthreads; ++ti) {
-            futs.push_back(std::async(std::launch::async, [&, ti]() {
-                Part P;
-                samFile* fp = sam_open(bams[bi].c_str(), "r");
-                if (!fp) { P.ok = false; return P; }
-                if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
-                sam_hdr_t* hdr = sam_hdr_read(fp);
-                if (!hdr) { sam_close(fp); P.ok = false; return P; }
-                hts_idx_t* idx = sam_index_load(fp, bams[bi].c_str());
-                if (!idx) { sam_hdr_destroy(hdr); sam_close(fp); P.ok = false; return P; }
-                bam1_t* b = bam_init1();
+        const size_t nchunks = cns_chunk_count(fetch.size(), nthreads);
+        std::vector<Part> parts(nchunks);
+        cns_run_chunks(nthreads, nchunks,
+            [&]() { return std::make_unique<CnsBamReader>(bams[bi], reference); },
+            [&](CnsBamReader& rd, size_t c) {
+                Part& P = parts[c];
+                if (!rd.ok()) { P.ok = false; return; }
+                samFile* fp = rd.fp; sam_hdr_t* hdr = rd.hdr; hts_idx_t* idx = rd.idx; bam1_t* b = rd.b;
                 std::string sseq, squal;
-                const size_t lo = fetch.size() * ti / nthreads;
-                const size_t hi = fetch.size() * (ti + 1) / nthreads;
+                const size_t lo = fetch.size() * c / nchunks;
+                const size_t hi = fetch.size() * (c + 1) / nchunks;
                 for (size_t ri = lo; ri < hi; ++ri) {
                     const int tid = sam_hdr_name2tid(hdr, fetch[ri].chrom.c_str());
                     if (tid < 0) continue;
@@ -694,18 +758,13 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
                     }
                     hts_itr_destroy(it);
                 }
-                bam_destroy1(b);
-                hts_idx_destroy(idx); sam_hdr_destroy(hdr); sam_close(fp);
-                return P;
-            }));
-        }
+            });
         // Merge. Clip ORDER matters: the per-type fan writes the FASTQ in `clips` order, and a
         // candidate's n_cnt indices -- and therefore bwa's input order, whose tie-break among
-        // equal-scoring consensus placements is input-index dependent -- follow it. Stripes are
-        // contiguous and taken in ascending region order, so concatenating them in thread order
+        // equal-scoring consensus placements is input-index dependent -- follow it. Chunks are
+        // contiguous and in ascending region order, so concatenating them in chunk order
         // reproduces coordinate order, which is the order a per-candidate fetch sees.
-        for (auto& f : futs) {
-            Part P = f.get();
+        for (auto& P : parts) {
             if (!P.ok) return false;
             clips.insert(clips.end(), std::make_move_iterator(P.clips.begin()),
                          std::make_move_iterator(P.clips.end()));
@@ -741,25 +800,24 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
             for (size_t i = 0; i < v.size(); ) {
                 long beg = v[i], end = v[i] + 1;
                 while (++i < v.size() && v[i] - end <= kMergeSlack) end = v[i] + 1;
-                mregions.push_back({kv.first, {beg, end}});
+                // cut a long merged region into consecutive pieces; each piece returns the
+                // reads overlapping it, so together they return the same reads
+                for (long pb = beg; pb < end; pb += kCnsMaxRegionSpan)
+                    mregions.push_back({kv.first, {pb, std::min(end, pb + kCnsMaxRegionSpan)}});
             }
         }
         const int nthreads = std::max(1, std::min<int>(bwa_threads, (int)std::max<size_t>(mregions.size(), 1)));
-        std::vector<std::future<std::map<std::pair<std::string,int>, std::string>>> futs;
-        for (int ti = 0; ti < nthreads && !mregions.empty(); ++ti) {
-            futs.push_back(std::async(std::launch::async, [&, ti]() {
-                std::map<std::pair<std::string,int>, std::string> local;
-                samFile* fp = sam_open(bams[bi].c_str(), "r");
-                if (!fp) return local;
-                if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
-                sam_hdr_t* hdr = sam_hdr_read(fp);
-                if (!hdr) { sam_close(fp); return local; }
-                hts_idx_t* idx = sam_index_load(fp, bams[bi].c_str());
-                if (!idx) { sam_hdr_destroy(hdr); sam_close(fp); return local; }
-                bam1_t* b = bam_init1();
+        const size_t nchunks = mregions.empty() ? 0 : cns_chunk_count(mregions.size(), nthreads);
+        std::vector<std::map<std::pair<std::string,int>, std::string>> mparts(nchunks);
+        cns_run_chunks(nthreads, nchunks,
+            [&]() { return std::make_unique<CnsBamReader>(bams[bi], reference); },
+            [&](CnsBamReader& rd, size_t c) {
+                auto& local = mparts[c];
+                if (!rd.ok()) return;
+                samFile* fp = rd.fp; sam_hdr_t* hdr = rd.hdr; hts_idx_t* idx = rd.idx; bam1_t* b = rd.b;
                 std::string mseq;
-                const size_t lo = mregions.size() * ti / nthreads;
-                const size_t hi = mregions.size() * (ti + 1) / nthreads;
+                const size_t lo = mregions.size() * c / nchunks;
+                const size_t hi = mregions.size() * (c + 1) / nchunks;
                 for (size_t ri = lo; ri < hi; ++ri) {
                     const int tid = sam_hdr_name2tid(hdr, mregions[ri].first.c_str());
                     if (tid < 0) continue;
@@ -784,14 +842,10 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
                     }
                     hts_itr_destroy(it);
                 }
-                bam_destroy1(b);
-                hts_idx_destroy(idx); sam_hdr_destroy(hdr); sam_close(fp);
-                return local;
-            }));
-        }
+            });
         // First writer wins, matching the old single-pass "skip if already present". Order-
         // independent regardless: there is exactly one primary alignment per (qname, is_read1).
-        for (auto& f : futs) for (auto& kv : f.get()) mate_seq.emplace(kv.first, std::move(kv.second));
+        for (auto& local : mparts) for (auto& kv : local) mate_seq.emplace(kv.first, std::move(kv.second));
     }
     }   // end per-input-file loop
 
