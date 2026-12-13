@@ -18,6 +18,58 @@ import global_values
 _B_TD_PROFILE = os.environ.get("XTEA_TD_PROFILE", "") == "1"
 
 
+def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
+    """Yield (index, reads) for each half-open window [start, end) in l_windows, where
+    reads are what samfile.fetch(chrm_in_bam, start, end) returns, in the same order.
+
+    Overlapping windows are merged and each merged span is fetched (decoded) once; every
+    read is then handed to each window it overlaps, by the rule the index iterator itself
+    applies: reference_start < end and end position > start, where the end position of an
+    unmapped or reference-free record is reference_start + 1. Windows are yielded once no
+    later read can reach them, so not in input order; the reads of each keep file order.
+    """
+    l_order = sorted(range(len(l_windows)), key=lambda k: (l_windows[k][0], k))
+    n_win = len(l_order)
+    i = 0
+    while i < n_win:
+        span_start, span_end = l_windows[l_order[i]]
+        j = i + 1
+        while j < n_win and l_windows[l_order[j]][0] < span_end:
+            if l_windows[l_order[j]][1] > span_end:
+                span_end = l_windows[l_order[j]][1]
+            j += 1
+        # windows l_order[i:j] lie inside [span_start, span_end)
+        l_active = []  # [start, end, index, reads], opened in start order
+        i_next = i
+        for algnmt in samfile.fetch(chrm_in_bam, span_start, span_end):
+            r_beg = algnmt.reference_start
+            r_end = algnmt.reference_end
+            if r_end is None or r_end <= r_beg:
+                r_end = r_beg + 1
+            # positions arrive sorted: a window ending at or before r_beg is complete
+            if any(w[1] <= r_beg for w in l_active):
+                l_keep = []
+                for w in l_active:
+                    if w[1] <= r_beg:
+                        yield w[2], w[3]
+                    else:
+                        l_keep.append(w)
+                l_active = l_keep
+            while i_next < j and l_windows[l_order[i_next]][0] < r_end:
+                k = l_order[i_next]
+                l_active.append([l_windows[k][0], l_windows[k][1], k, []])
+                i_next += 1
+            for w in l_active:
+                if w[0] < r_end and r_beg < w[1]:
+                    w[3].append(algnmt)
+        for w in l_active:
+            yield w[2], w[3]
+        while i_next < j:  # windows no read reached
+            yield l_order[i_next], []
+            i_next += 1
+        i = j
+
+
 def unwrap_parse_td_sibling_from_bam(arg, **kwarg):
     return XOrphanTransduction.parse_td_sibling_by_site(*arg, **kwarg)
 
@@ -446,11 +498,19 @@ class XOrphanTransduction(XTransduction):
         l_rslts_rcd=[]
         samfile = pysam.AlignmentFile(sf_bam, "rb", reference_filename=self.sf_reference)
         m_chrm_id = self._get_chrm_id_name(samfile)
+        # Each site's reads are those of samfile.fetch(chrm_in_bam, start_pos, end_pos);
+        # neighboring windows overlap, so overlapping ones are fetched once together.
+        # Results are put back in l_positions order.
+        l_windows = []
         for insertion_pos in l_positions:
             start_pos = insertion_pos - extnd
             if start_pos <= 0:
                 start_pos = 1
             end_pos = insertion_pos + extnd
+            l_windows.append((start_pos, end_pos))
+        m_site_rcd = {}
+        for i_site, l_site_reads in _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
+            insertion_pos = l_positions[i_site]
             i_max_ncov=global_values.MAX_COV_TIMES
 
             m_ldisc={}
@@ -477,7 +537,7 @@ class XOrphanTransduction(XTransduction):
             l_local_rc_disc_pos=[]#save the local
             l_local_nrc_disc_pos=[]
             #here save the read ids into a file (will collect the reads and realigned to long reads assembly)
-            for algnmt in samfile.fetch(chrm_in_bam, start_pos, end_pos):  ##fetch reads mapped to "chrm:start_pos-end_pos"
+            for algnmt in l_site_reads:  ##reads mapped to "chrm:start_pos-end_pos"
                 if algnmt.is_unmapped == True:  #unmapped
                     continue
                 l_cigar = algnmt.cigar
@@ -683,8 +743,10 @@ class XOrphanTransduction(XTransduction):
 #print "Pass polyA, two-side consistent, background-checking and coverage-checking"
                 basic_rcd = (chrm, insertion_pos, s_rmchrm, i_lpos, i_rpos, n_lclip, n_rclip, n_lpolyA, n_rpolyT,
                              nlspt, nrspt, n_l_rc, n_l_nrc, n_r_rc, n_r_nrc, f_lcov, f_rcov)
-                l_rslts_rcd.append(basic_rcd)
+                m_site_rcd[i_site] = basic_rcd
         samfile.close()
+        for i_site in sorted(m_site_rcd):
+            l_rslts_rcd.append(m_site_rcd[i_site])
         return l_rslts_rcd
 
 ####
