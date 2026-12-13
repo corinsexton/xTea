@@ -9,6 +9,16 @@ CXXFLAGS ?= -O2 -Wall -Wextra -std=c++17 -pthread
 PKG     ?= pkg-config
 comma   := ,
 
+# Optional htslib prefix built with libdeflate (configure --with-libdeflate): BGZF blocks are then
+# inflated by libdeflate instead of zlib, which decodes the same bytes faster. Override with
+# `make HTS_PREFIX=/path/to/prefix`, or `make HTS_PREFIX=` to use the htslib pkg-config finds on
+# PKG_CONFIG_PATH. That htslib is also used when $(HTS_PREFIX)/lib/pkgconfig/htslib.pc does not exist.
+HTS_PREFIX ?= /n/data1/hms/dbmi/park/corinne/auto-optimize/2026-12-11-xtea2/autooptimize/deps/htslib-1.22-libdeflate
+HTS_PC_DIR := $(if $(HTS_PREFIX),$(wildcard $(HTS_PREFIX)/lib/pkgconfig/htslib.pc),)
+ifneq ($(HTS_PC_DIR),)
+PKG := PKG_CONFIG_PATH=$(HTS_PREFIX)/lib/pkgconfig $(PKG)
+endif
+
 HTS_CFLAGS := $(shell $(PKG) --cflags htslib)
 HTS_LIBS   := $(shell $(PKG) --libs htslib)
 HTS_LIBDIR := $(shell $(PKG) --variable=libdir htslib)
