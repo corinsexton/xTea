@@ -74,8 +74,10 @@ Dependencies: numpy and scipy only.
 import math
 
 import numpy as np
-from scipy.optimize import minimize
-from scipy.special import betaln, gammaln
+
+# scipy is imported inside the functions that use it: the pipeline steps import this module
+# through x_gvcf / x_TEA_main, and most of them never genotype, so a module-level import
+# would make every step process pay scipy's import time.
 
 BWA_HALF_READ_MIN_SCORE = 45      # x_genotype_feature fmap window (|start - pos| < 45)
 DEFAULT_RHO = 0.05                # germline; coverage of the 95% interval 0.91-0.98 on 6 genomes
@@ -188,6 +190,7 @@ def p_alt(v, y, cal):
 def betabinom_logpmf(k, n, p, rho=DEFAULT_RHO):
     """log P(k | n) for a beta-binomial with mean p and intra-class correlation rho (rho <= 0:
     binomial). Broadcasts; n = 0 gives 0."""
+    from scipy.special import betaln, gammaln
     k = np.asarray(k, float)
     n = np.asarray(n, float)
     p = np.asarray(p, float)
@@ -236,6 +239,7 @@ def fit_calibration(counts, lib, S, t, rho=DEFAULT_RHO, min_informative=MIN_INFO
     """Per-sample fit of FIT_KEYS and the hom fraction w, maximizing
     sum log[(1 - w) L(0.5) + w L(1)] over the calls in `use` (default: all) that have both SR and
     PE reads. Returns a dict: the calibration, w, source ("fit" or "default"), reason, n_used."""
+    from scipy.optimize import minimize
     c = np.asarray(counts, float).reshape(-1, 4)
     S = np.asarray(S, float)
     t = np.asarray(t, float)

@@ -9,6 +9,7 @@
 import contextlib
 import os
 import sys
+import threading
 import time
 import pysam
 from subprocess import *
@@ -277,9 +278,13 @@ class XTransduction():
 ####
         # align the picked disc and clip parts to the FL-L1 flank regions
         bwa_align = BWAlign(global_values.BWA_PATH, global_values.BWA_REALIGN_CUTOFF, self.n_jobs)
-        with td_phase("flank_bwa_index", i_rep_type):
-            cmd = "{0} index {1}".format(global_values.BWA_PATH, sf_flank_with_poly)
-            self.cmd_runner.run_cmd_small_output(cmd)####
+        # The flank index is single-threaded and nothing reads it before the clip realign, so it
+        # is started here and waited for just before that realign: it runs beside the read
+        # gather instead of ahead of it. Same command and output files as a blocking run.
+        cmd = "{0} index {1}".format(global_values.BWA_PATH, sf_flank_with_poly)
+        print(("Running command: {0}\n".format(cmd)))
+        t_index0 = time.monotonic()
+        p_index = Popen(cmd, shell=True, stdout=DEVNULL)
 
         # 2. re-collect the reads for the sites
         sf_clip_fq = self.working_folder + "raw_candidate_sites_all_clip.fq"
@@ -320,9 +325,40 @@ class XTransduction():
             with td_phase("clip_gather", i_rep_type):
                 x_filter.collect_clipped_reads(sf_raw_slct, extnd, sf_clip_fq)
 
+        p_index.wait()
+        # time from the start of the index to its end, most of it now beside the gather
+        sys.stderr.write("[TD-PHASE]\t{0}\t{1}\t{2}\t{3:.2f}\n".format(
+            os.getpid(), i_rep_type, "flank_bwa_index", time.monotonic() - t_index0))
+        sys.stderr.flush()
+
+        # When the gather already wrote the disc FASTA (native gather, or the driver's
+        # precomputed one), the disc realign needs only that FASTA and the flank index, so it
+        # runs on a thread beside the clip realign. The legacy disc gather below needs the
+        # clip parse first, so that path stays serial.
+        sf_disc_algnmt = self.working_folder + "temp_transduction_disc.sam"
+        b_disc_early = bool(s_td_gather_bin) or b_td_precomputed
+        disc_thread = None
+        disc_err = []
+        if b_disc_early:
+            def _disc_realign():
+                try:
+                    with td_phase("disc_bwa_realign", i_rep_type):
+                        bwa_align.realign_disc_reads(sf_flank_with_poly, sf_disc_fa, sf_disc_algnmt)
+                except BaseException as e:  # re-raised on the calling thread
+                    disc_err.append(e)
+
+            disc_thread = threading.Thread(target=_disc_realign)
+            disc_thread.start()
+
         sf_clip_algnmt = self.working_folder + "temp_transduction_clip.sam"
-        with td_phase("clip_bwa_realign", i_rep_type):
-            bwa_align.realign_clipped_read_with_polyA(sf_flank_with_poly, sf_clip_fq, sf_clip_algnmt)
+        try:
+            with td_phase("clip_bwa_realign", i_rep_type):
+                bwa_align.realign_clipped_read_with_polyA(sf_flank_with_poly, sf_clip_fq, sf_clip_algnmt)
+        finally:
+            if disc_thread is not None:
+                disc_thread.join()
+        if disc_err:
+            raise disc_err[0]
         # clean temp files
         x_filter.clean_file_by_path(sf_clip_fq)#
 
@@ -348,9 +384,9 @@ class XTransduction():
             with td_phase("disc_gather", i_rep_type):
                 x_filter.collect_disc_reads(sf_clip_tmp_out, extnd, bin_size, sf_disc_fa)
         # ##re-align the disc reads
-        sf_disc_algnmt = self.working_folder + "temp_transduction_disc.sam"
-        with td_phase("disc_bwa_realign", i_rep_type):
-            bwa_align.realign_disc_reads(sf_flank_with_poly, sf_disc_fa, sf_disc_algnmt)
+        if not b_disc_early:
+            with td_phase("disc_bwa_realign", i_rep_type):
+                bwa_align.realign_disc_reads(sf_flank_with_poly, sf_disc_fa, sf_disc_algnmt)
         x_filter.clean_file_by_path(sf_disc_fa)
 
         n_half_cutoff = params.n_half_disc
