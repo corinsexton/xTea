@@ -625,11 +625,13 @@ class PrestartedStep:
     go time, since a step started at its turn would have seen the latter.
     """
 
-    def __init__(self, name, argv, env):
+    def __init__(self, name, argv, env, held_env=None):
         self.name, self.argv, self.env = name, list(argv), dict(env)
         self.cmd = [sys.executable, XTEA_MAIN] + self.argv
         self.side = tempfile.TemporaryFile()
         child_env = dict(self.env)
+        # held_env: variables only the held process sees, for its setup before go.
+        child_env.update(held_env or {})
         child_env[step_gate.GATE_ENV] = "stdin"
         self.proc = subprocess.Popen(self.cmd, cwd=str(HERE), stdin=subprocess.PIPE,
                                      stdout=self.side, stderr=subprocess.STDOUT, env=child_env)
@@ -1599,6 +1601,34 @@ def run_td_gather_driver(type_ctx, cfg, opt, sample_root, cns_extnd, logfh,
     # Inherited by every x_TEA_main transduction subprocess in the next wave.
     os.environ[downstream_unified.ENV_TD_PRECOMPUTED] = "1"
     return len(entries)
+
+
+GENE_CHRMS_MAX_LEN = 32768
+
+
+def gene_chrm_superset(type_ctx):
+    """The chromosome names of every type's disc candidates and raw disc sites, joined by
+    commas, for a gene step held ahead of the merged call list (step_gate.GENE_CHRMS_ENV);
+    None when a list is missing or the names are too many for one variable. The calls are
+    expected to lie on these chromosomes; the gene step checks that at go and loads every
+    chromosome when they do not."""
+    s_chrms = set()
+    for (_t, _spec, _paths, _dirs, type_dir) in type_ctx:
+        disc_out = str(type_dir / "candidate_list_from_disc.txt")
+        for sf in (disc_out, f"{disc_out}.clip_sites_raw_disc.txt"):
+            if not os.path.isfile(sf):
+                return None
+            with open(sf) as fin:
+                for line in fin:
+                    if line[0] == "#":
+                        continue
+                    fields = line.split(None, 1)
+                    if fields:
+                        s_chrms.add(fields[0])
+    s_joined = ",".join(sorted(s_chrms))
+    if "," in "".join(s_chrms) or len(s_joined) > GENE_CHRMS_MAX_LEN:
+        return None
+    return s_joined
 
 
 def shared_gene_argv(cfg, opt, sample_root, bam_list):
@@ -2930,9 +2960,12 @@ def main():
                 on. Started at the phase's start, its single-core load competes with the
                 flanked transductions for the busiest cores of the phase."""
                 if prestart_enabled(opt) and cfg.get("gene_gff3"):
+                    s_chrms = gene_chrm_superset(type_ctx)
                     return PrestartedStep(
                         "shared:gene", shared_gene_argv(cfg, opt, sample_root, bam_list),
-                        os.environ)
+                        os.environ,
+                        held_env=None if s_chrms is None
+                        else {step_gate.GENE_CHRMS_ENV: s_chrms})
                 return None
 
             with phase("downstream_parallel"), killed_on_error(lambda: gene_early):

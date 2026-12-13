@@ -957,12 +957,25 @@ if __name__ == '__main__':
         if i_user_extnd>iextnd:
             iextnd=i_user_extnd
         if os.environ.get(step_gate.GATE_ENV) == "stdin":
-            # Started ahead of its turn: the input does not exist yet, so load every
-            # chromosome. Hits on the input's chromosomes are the same as from the load
-            # restricted to them (see load_gene_annotation_with_extnd).
-            gff.load_gene_annotation_with_extnd(iextnd)
+            # Started ahead of its turn: the input does not exist yet. The driver may name
+            # the chromosomes the calls can come from (GENE_CHRMS_ENV); load those, or every
+            # chromosome when it names none. Hits on the input's chromosomes are the same as
+            # from the load restricted to them (see load_gene_annotation_with_extnd).
+            s_pre_chrms = None
+            s_env_chrms = os.environ.get(step_gate.GENE_CHRMS_ENV)
+            if s_env_chrms is not None:
+                s_pre_chrms = set()
+                for s_chrm in s_env_chrms.split(","):
+                    if s_chrm:
+                        s_pre_chrms.update(gff.chrm_forms(s_chrm))
+            b_full = gff.load_gene_annotation_with_extnd(iextnd, s_pre_chrms)
             gff.index_gene_annotation_interval_tree()
             step_gate.wait_go()  # the merged call list is read from here on
+            if not b_full and not gff.chrms_of_results(sf_input) <= s_pre_chrms:
+                # A call on a chromosome the held load skipped: load every chromosome.
+                gff = GFF3(sf_gene_annotation)
+                gff.load_gene_annotation_with_extnd(iextnd)
+                gff.index_gene_annotation_interval_tree()
         else:
             gff.load_gene_annotation_with_extnd(iextnd, gff.chrms_of_results(sf_input))
             gff.index_gene_annotation_interval_tree()

@@ -68,18 +68,22 @@ class GFF3():
     #a full load, because the gene table is per chromosome and m_region_info is keyed by
     #gene_id: if any gene_id of a parsed record also occurs on a skipped line, the regions
     #would mix across chromosomes, so the whole file is loaded instead.
+    #Returns True when every record was parsed (no s_chrms, or the fallback above), False
+    #when only the records on s_chrms were. A load restricted to a set S answers queries on
+    #any subset of S as a full load does, by the same argument.
     def load_gene_annotation_with_extnd(self, iextnd, s_chrms=None):
         if s_chrms is None:
             self._load_gene_annotation_with_extnd(iextnd, None)
-            return
+            return True
         m_gene_annotation0 = copy.deepcopy(self.m_gene_annotation)
         m_region_info0 = copy.deepcopy(self.m_region_info)
         s_kept_ids, s_skipped_ids = self._load_gene_annotation_with_extnd(iextnd, s_chrms)
         if s_kept_ids.isdisjoint(s_skipped_ids):
-            return
+            return False
         self.m_gene_annotation = m_gene_annotation0
         self.m_region_info = m_region_info0
         self._load_gene_annotation_with_extnd(iextnd, None)
+        return True
 
     #With s_chrms None, parses every record and returns None. Otherwise parses only the
     #records on s_chrms and returns (gene_ids of the parsed records, a superset of the
@@ -188,10 +192,13 @@ class GFF3():
                 fields = line.split(None, 1)
                 if len(fields) < 1:
                     continue
-                chrm = self._process_chrm_name2(fields[0])
-                s_chrms.add(chrm)
-                s_chrms.add(self._process_chrm_name2(chrm))
+                s_chrms.update(self.chrm_forms(fields[0]))
         return s_chrms
+
+    #The names chrms_of_results gives for one chromosome name.
+    def chrm_forms(self, chrm0):
+        chrm = self._process_chrm_name2(chrm0)
+        return (chrm, self._process_chrm_name2(chrm))
 ####
 
     # ##For each chrom, sort according to the start position of each region

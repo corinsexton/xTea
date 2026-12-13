@@ -14,6 +14,10 @@ import sys
 
 GATE_ENV = "XTEA_STEP_GATE"
 GO_BYTE = b"1"
+# Set only on a gene step started ahead of time: a comma-separated list of chromosome names
+# that the merged call list is expected to stay within. The step loads only their gene
+# records and falls back to the full load when a call lies elsewhere.
+GENE_CHRMS_ENV = "XTEA_GENE_CHRMS"
 
 _passed = False
 
