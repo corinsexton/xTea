@@ -2318,6 +2318,8 @@ def main():
         # reading happens here, once. Unconditional since trim step 4.
         realign_tsv = None
         disc_arrays = None
+        disc_pos_out = None
+        cand_pools = {}          # type -> its candidate-list worker, when started early
         disc_params = None       # (iextend, std_var, disc_cutoff, b_with_chr)
         cns_extnd = None         # cns collection window = int(mean_is + 3*std) (== x_TEA_main max_is)
         cns_read_length = None   # READ_LENGTH the cns step sets (x_TEA_main --cns: set_read_length(rlth))
@@ -2334,6 +2336,21 @@ def main():
             # XTEA_CNS_PRECOMPUTED_ALIGN below). Unsetting it is the rollback.
             if opt.td_gather_scan:
                 os.environ["XTEA_SCAN_TD_GATHER"] = scan_bin
+            # One worker process per type for the candidate lists, started now so each can
+            # parse and index its type's repeat annotation (several seconds for Alu) while
+            # the scan pass runs; the lists themselves are submitted once the scan's outputs
+            # exist. The chr-prefix convention is read here from the first input's header,
+            # as it is after the scan; the annotation cache key includes it.
+            if opt.cores and opt.cores > 1 and opt.scan_disc:
+                import pysam
+                _bf = pysam.AlignmentFile(input_paths[0], "rb", reference_filename=cfg["reference"])
+                _pre_with_chr = bool(any(r.startswith("chr") for r in _bf.references[:5]))
+                _bf.close()
+                for t in types:
+                    ex = concurrent.futures.ProcessPoolExecutor(max_workers=1)
+                    ex.submit(disc_adapter.preload_type_annotation,
+                              type_paths[t]["annotation"], t, _pre_with_chr)
+                    cand_pools[t] = ex
             ref_key = ("copies_with_flank" if opt.scan_realign_ref == "copies_with_flank"
                        else "cns")
             cns_by_family = {scan_adapter.TYPE_TO_FAMILY[t]: type_paths[t][ref_key] for t in types}
@@ -2498,10 +2515,12 @@ def main():
                 f"mean_is={mean_is:.0f} std={std_var:.0f} iextend={iextend} "
                 f"disc_cutoff={disc_cutoff}")
             log(f"=== loading disc-pos stream {disc_pos_out} ===")
-            with phase("disc_pos_load"):
-                disc_arrays = disc_adapter.load_disc_pos(disc_pos_out)
-            log(f"disc-pos loaded: {sum(len(v[0]) for v in disc_arrays.values())} records "
-                f"across {len(disc_arrays)} contigs")
+            # The early candidate-list workers each load the stream themselves.
+            if not cand_pools:
+                with phase("disc_pos_load"):
+                    disc_arrays = disc_adapter.load_disc_pos(disc_pos_out)
+                log(f"disc-pos loaded: {sum(len(v[0]) for v in disc_arrays.values())} records "
+                    f"across {len(disc_arrays)} contigs")
 
         # --- Phase 1: build every type's candidate lists (needed before the single cns collect) ---
         # Loaded ONCE for all types: the intervals are identical per type and parsing the
@@ -2571,7 +2590,24 @@ def main():
                 opt.tumor, (30 if getattr(opt, "mosaic", False) else 100)))
         cand_shared = (disc_arrays, the_region_mask)
         n_cand_workers = min(len(cand_jobs), max(1, int(opt.cores or 1)))
-        if (b_clip or b_disc) and n_cand_workers > 1:
+        if (b_clip or b_disc) and cand_pools:
+            try:
+                cand_futs = [cand_pools[t].submit(
+                    disc_adapter.candidate_lists_one_type_from_file,
+                    disc_pos_out, the_region_mask, i == 0, *job)
+                    for i, ((t, spec, paths, dirs, type_dir), job)
+                    in enumerate(zip(type_ctx, cand_jobs))]
+                for i, ((t, spec, paths, dirs, type_dir), fut) in enumerate(zip(type_ctx, cand_futs)):
+                    msgs = fut.result()
+                    if i == 0 and msgs:
+                        log(msgs.pop(0))
+                    log(f"=== type {t} (rtype {spec['rtype']}): candidate lists ===")
+                    for m in msgs:
+                        log(m)
+            finally:
+                for ex in cand_pools.values():
+                    ex.shutdown(wait=True, cancel_futures=True)
+        elif (b_clip or b_disc) and n_cand_workers > 1:
             with concurrent.futures.ProcessPoolExecutor(
                     max_workers=n_cand_workers,
                     initializer=disc_adapter.init_candidate_worker,

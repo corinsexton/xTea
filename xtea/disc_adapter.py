@@ -135,6 +135,18 @@ def _count_window(disc_arrays, site_chrm, w_start, w_end, i_max_is,
     return n_cnt, n_raw, (b_cluster, c_chrm, c_pos)
 
 
+def type_annotation(annotation, mei_type, b_with_chr):
+    """The indexed repeat annotation the disc step of `mei_type` tests mates against.
+
+    Cached per process (x_annotation.get_indexed_annotation), so a call made earlier in
+    the same process, e.g. by preload_type_annotation, is reused by run_disc_from_scan.
+    """
+    boundary_extnd = family_params.for_name(mei_type).annotation_extend
+    return get_indexed_annotation(annotation, b_with_chr,
+                                  "load_rmsk_annotation_with_extnd_with_lenth_cutoff",
+                                  boundary_extnd, 0)
+
+
 def run_disc_from_scan(clip_out, disc_out, disc_arrays, annotation, mei_type,
                        iextend, std_var, disc_cutoff, read_len, wfolder,
                        b_with_chr=True, b_tumor=False, peak_window=100,
@@ -163,11 +175,8 @@ def run_disc_from_scan(clip_out, disc_out, disc_arrays, annotation, mei_type,
     #    process-wide mutation for a local decision, and one that left the flag set to
     #    whichever type this per-type loop processed last. It is now just the family's
     #    own parameter.
-    boundary_extnd = family_params.for_name(mei_type).annotation_extend
     #CACHED AND SHARED -- read-only. See x_annotation.get_indexed_annotation.
-    xannotation = get_indexed_annotation(annotation, b_with_chr,
-                                         "load_rmsk_annotation_with_extnd_with_lenth_cutoff",
-                                         boundary_extnd, 0)
+    xannotation = type_annotation(annotation, mei_type, b_with_chr)
 
     i_max_is = 2500
     if int(I_IS + 3 * std_var) > i_max_is:
@@ -280,3 +289,25 @@ def candidate_lists_one_type(realign_tsv, mei_type, clip_out, disc_out, b_clip, 
             b_with_chr=b_with_chr, b_tumor=b_tumor, peak_window=peak_window,
             log=msgs.append)
     return msgs
+
+
+# A worker process dedicated to one type can parse and index that type's annotation
+# before the disc-pos stream exists (it depends only on the annotation file, the type
+# and the BAM's chr-prefix convention), so the parse overlaps the scan pass instead of
+# following it. The per-process cache key covers every input, so a preload made with
+# other arguments is simply not reused.
+def preload_type_annotation(annotation, mei_type, b_with_chr):
+    type_annotation(annotation, mei_type, b_with_chr)
+
+
+def candidate_lists_one_type_from_file(disc_pos_file, the_region_mask, b_report_load, *job):
+    """candidate_lists_one_type in a worker started before the disc-pos stream existed:
+    the worker loads the stream itself (load_disc_pos, as the driver otherwise does), and
+    with b_report_load its first log line is the driver's "disc-pos loaded" line."""
+    disc_arrays = load_disc_pos(disc_pos_file)
+    init_candidate_worker(disc_arrays, the_region_mask)
+    msgs = []
+    if b_report_load:
+        msgs.append(f"disc-pos loaded: {sum(len(v[0]) for v in disc_arrays.values())} records "
+                    f"across {len(disc_arrays)} contigs")
+    return msgs + candidate_lists_one_type(*job)
