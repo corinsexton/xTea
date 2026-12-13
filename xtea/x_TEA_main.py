@@ -941,7 +941,7 @@ if __name__ == '__main__':
         i_user_extnd = options.extend
         if i_user_extnd>iextnd:
             iextnd=i_user_extnd
-        gff.load_gene_annotation_with_extnd(iextnd)
+        gff.load_gene_annotation_with_extnd(iextnd, gff.chrms_of_results(sf_input))
         gff.index_gene_annotation_interval_tree()
         gff.annotate_results(sf_input, sf_output)
 
