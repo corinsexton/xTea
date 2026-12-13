@@ -16,6 +16,7 @@
 #pragma once
 #include <cstdio>
 #include <cstring>
+#include <cctype>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -374,6 +375,65 @@ inline bool parse_site_qname(const std::string& qn, std::string& chrom, long& po
     return true;
 }
 
+// Collapse a FASTQ to one record per distinct sequence, for a realign that only needs each
+// read's mapped/unmapped verdict. bwa mem aligns every single-end read on its own and ignores
+// base qualities, so whether a read's primary alignment maps is a function of its sequence
+// alone (the read name only breaks ties between equal hits, i.e. picks WHICH hit, never
+// whether there is one). Clips at one breakpoint repeat sequences, so each distinct sequence
+// is aligned once and its verdict expanded to every read carrying it.
+//
+// Writes "@u<i>" records to a new temp file (path returned; "" on an I/O error) and fills
+// groups[i] with the names of the reads whose sequence is record i, each name cut the way bwa
+// cuts a FASTQ name for its SAM QNAME (at the first whitespace, then a trailing /1 or /2).
+inline std::string dedup_fastq_by_seq(const std::string& in_path,
+                                      std::vector<std::vector<std::string>>& groups) {
+    groups.clear();
+    char tmpl[] = "/tmp/xtea_clipfq_uniq_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return std::string();
+    close(fd);
+    FILE* in = std::fopen(in_path.c_str(), "r");
+    FILE* out = std::fopen(tmpl, "w");
+    if (!in || !out) { if (in) std::fclose(in); if (out) std::fclose(out); ::unlink(tmpl); return std::string(); }
+    std::vector<char> obuf(1 << 20);
+    setvbuf(out, obuf.data(), _IOFBF, obuf.size());
+    std::unordered_map<std::string, size_t> index;
+    char* line[4] = {nullptr, nullptr, nullptr, nullptr}; size_t cap[4] = {0, 0, 0, 0};
+    ssize_t len[4];
+    std::string seq;
+    for (;;) {
+        len[0] = getline(&line[0], &cap[0], in);
+        if (len[0] == -1) break;
+        bool short_rec = false;
+        for (int k = 1; k < 4; ++k) {
+            len[k] = getline(&line[k], &cap[k], in);
+            if (len[k] == -1) { short_rec = true; break; }
+        }
+        if (short_rec) break;
+        // name: after '@', up to the first whitespace; drop a trailing /1 or /2 (bwa does).
+        const char* h = line[0] + (len[0] > 0 && line[0][0] == '@' ? 1 : 0);
+        size_t nl = 0;
+        while (h + nl < line[0] + len[0] && !std::isspace((unsigned char)h[nl])) ++nl;
+        if (nl > 2 && h[nl - 2] == '/' && (h[nl - 1] == '1' || h[nl - 1] == '2')) nl -= 2;
+        ssize_t sl = len[1];
+        while (sl > 0 && (line[1][sl - 1] == '\n' || line[1][sl - 1] == '\r')) --sl;
+        seq.assign(line[1], (size_t)sl);
+        auto ins = index.emplace(seq, groups.size());
+        if (ins.second) {
+            groups.emplace_back();
+            std::fprintf(out, "@u%zu\n", ins.first->second);
+            std::fwrite(line[1], 1, (size_t)len[1], out);
+            std::fwrite(line[2], 1, (size_t)len[2], out);
+            std::fwrite(line[3], 1, (size_t)len[3], out);
+        }
+        groups[ins.first->second].emplace_back(h, nl);
+    }
+    for (int k = 0; k < 4; ++k) free(line[k]);
+    std::fclose(in);
+    if (std::fclose(out) != 0) { ::unlink(tmpl); return std::string(); }
+    return std::string(tmpl);
+}
+
 // Realign a candidate FASTQ against all families concurrently; write per-site/family L/R counts.
 // Output (sorted by chrom,pos then family): chrom \t pos \t family \t nL \t nR \t mate_in_rep
 // With want_polya, two more columns are APPENDED: npL \t npR -- the per-side counts of those
@@ -399,13 +459,31 @@ inline void realign_sites_file(const std::string& fastq_path,
     // one log per family.
     std::vector<RealignStats> stats(nf);
     std::vector<std::unordered_map<std::string, uint8_t>> mapped_by_family(nf);
+    // Align each distinct sequence once (dedup_fastq_by_seq) when only the mapped verdict is
+    // read. Not with a SAM tee (it must hold every read's own record) nor with want_polya (the
+    // polyA window depends on the read's side and on the strand of the hit bwa picks for it).
+    std::vector<std::vector<std::string>> groups;
+    std::string uniq_fq;
+    if (sam_out_prefix.empty() && !want_polya) uniq_fq = dedup_fastq_by_seq(fastq_path, groups);
     for (int fi = 0; fi < nf; ++fi) {
         stats[fi].family = families[fi].first;
         mapped_by_family[fi] = realign_one_file(
-            bwa_bin, families[fi].second, fastq_path, threads < 1 ? 1 : threads,
+            bwa_bin, families[fi].second, uniq_fq.empty() ? fastq_path : uniq_fq,
+            threads < 1 ? 1 : threads,
             sam_out_prefix.empty() ? std::string() : sam_out_prefix + families[fi].first + ".sam",
             out_path + "." + families[fi].first + ".bwa.log", &stats[fi], want_polya);
+        if (!uniq_fq.empty()) {
+            std::unordered_map<std::string, uint8_t> expanded;
+            for (const auto& kv : mapped_by_family[fi]) {
+                const size_t i = (size_t)std::strtoull(kv.first.c_str() + 1, nullptr, 10);
+                if (kv.first.empty() || kv.first[0] != 'u' || i >= groups.size()) continue;
+                for (const auto& qn : groups[i]) expanded.emplace(qn, 0);
+            }
+            mapped_by_family[fi].swap(expanded);
+            stats[fi].mapped = (long)mapped_by_family[fi].size();
+        }
     }
+    if (!uniq_fq.empty()) ::unlink(uniq_fq.c_str());
     // family -> site -> counts
     std::vector<std::map<std::pair<std::string, long>, FamilyCounts>> per_family(families.size());
     for (size_t fi = 0; fi < families.size(); ++fi) {

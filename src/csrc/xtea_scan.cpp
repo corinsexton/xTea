@@ -90,6 +90,7 @@ struct Options {
     // Python clip gather and its 50 Mb-bin disc mate gather.
     std::string td_sites, td_clip_fastq, td_disc_fa, td_disc_pos_out, td_manifest;
     long td_extnd = 400;
+    long td_near_clip = -1;  // --td-near-clip: N-mask clip records farther than this from the site
     long cns_extnd = 400;
     int cns_sample = 0;
     int min_clip_mapq = kMinClipMapqDefault, min_disc_mapq = kMinDiscMapqDefault;
@@ -537,7 +538,8 @@ void usage(FILE* f) {
       "  mate-in-rep: [--l1-bed F --alu-bed F --sva-bed F]  (mate_in_rep_clip_cnt: # clipped reads whose\n"
       "           mate lands in ANY given family's repeat annotation; 6th realign-out column)\n"
       "  td-gather: --td-sites SITES [--td-extnd N] [--td-clip-fastq F] [--td-disc-fa F]\n"
-      "           [--td-disc-pos F]  (transduction read gather; SITES order is significant)\n"
+      "           [--td-disc-pos F] [--td-near-clip N]  (transduction read gather; SITES order is\n"
+      "           significant; --td-near-clip writes clips > N bp from their site as all-N)\n"
       "           --td-manifest F    several families in ONE decode; per line, whitespace-sep:\n"
       "                              tag sites_file extnd clip_fastq disc_fa [disc_pos], '-' = none\n"
       "  mosaic:  [--mosaic-polya]        append npL/npR (per-side polyA-bearing realigned clip\n"
@@ -653,6 +655,7 @@ int main(int argc, char** argv) {
         {"td-sites",required_argument,0,50},{"td-extnd",required_argument,0,51},
         {"td-clip-fastq",required_argument,0,52},{"td-disc-fa",required_argument,0,53},
         {"td-disc-pos",required_argument,0,54},{"td-manifest",required_argument,0,55},
+        {"td-near-clip",required_argument,0,56},
         {"mosaic-polya",no_argument,0,60},{"clip-polya-filter",no_argument,0,61},
         {"realign-min-clip",required_argument,0,62},
         {"help",no_argument,0,'h'},{0,0,0,0}
@@ -686,6 +689,7 @@ int main(int argc, char** argv) {
             case 50: o.td_sites = optarg; break; case 51: o.td_extnd = atol(optarg); break;
             case 52: o.td_clip_fastq = optarg; break; case 53: o.td_disc_fa = optarg; break;
             case 54: o.td_disc_pos_out = optarg; break; case 55: o.td_manifest = optarg; break;
+            case 56: o.td_near_clip = atol(optarg); break;
             case 60: o.mosaic_polya = true; break; case 61: o.clip_polya_filter = true; break;
             case 62: o.realign_min_clip = atoi(optarg); break;
             case 'h': usage(stdout); return 0; default: usage(stderr); return 2;
@@ -769,6 +773,7 @@ int main(int argc, char** argv) {
         J.sites_file = o.td_sites; J.extnd = o.td_extnd;
         J.out_clip_fastq = o.td_clip_fastq; J.out_disc_fa = o.td_disc_fa;
         J.out_disc_pos = o.td_disc_pos_out; J.threads = o.threads;
+        J.near_clip = o.td_near_clip;
         if (!xtea::td::run_td_gather(o.bams, o.reference, J)) {
             std::fprintf(stderr, "error: td gather failed\n"); return 1;
         }

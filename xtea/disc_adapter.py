@@ -245,3 +245,38 @@ def run_disc_from_scan(clip_out, disc_out, disc_arrays, annotation, mei_type,
             mei_type, sum(len(m_peaks[c]) for c in m_peaks),
             len(disc_tmp_rows), n_raw_written, disc_out))
     return n_out
+
+
+# Per-type candidate lists in a worker process. The shared inputs (the disc-pos arrays and
+# the region mask) reach each worker once through the pool initializer: under fork they are
+# inherited, under spawn (macOS) they are pickled into each worker. Nothing here reads a
+# global the driver sets, so both start methods compute the same thing.
+_SHARED = {}
+
+
+def init_candidate_worker(disc_arrays, the_region_mask):
+    _SHARED["disc_arrays"] = disc_arrays
+    _SHARED["region_mask"] = the_region_mask
+
+
+def candidate_lists_one_type(realign_tsv, mei_type, clip_out, disc_out, b_clip, b_disc,
+                             min_clip, annotation, disc_params, wfolder, b_tumor,
+                             peak_window):
+    """Write one type's candidate_list_from_clip/disc; return its log lines in order."""
+    import scan_adapter
+    msgs = []
+    if b_clip:
+        nsites, nmasked = scan_adapter.write_clip_candidate_list(
+            realign_tsv, mei_type, clip_out, min_clip=min_clip,
+            region_mask=_SHARED["region_mask"])
+        msgs.append(f"{mei_type}:clip (xtea-scan) wrote {nsites} candidate positions -> {clip_out}"
+                    + (f" ({nmasked} dropped by --region-mask, "
+                       f"{100.0 * nmasked / max(1, nsites + nmasked):.1f}%)" if nmasked else ""))
+    if b_disc:
+        iextend, std_var, disc_cutoff, i_rlth, b_with_chr = disc_params
+        run_disc_from_scan(
+            clip_out, disc_out, _SHARED["disc_arrays"], annotation, mei_type,
+            iextend, std_var, disc_cutoff, i_rlth, wfolder,
+            b_with_chr=b_with_chr, b_tumor=b_tumor, peak_window=peak_window,
+            log=msgs.append)
+    return msgs

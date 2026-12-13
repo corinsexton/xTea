@@ -220,6 +220,12 @@ struct TdGatherEntry {
     std::string out_clip_fastq;  // == the legacy raw_candidate_sites_all_clip.fq
     std::string out_disc_fa;     // == the legacy raw_candidate_sites_all_disc.fa
     std::string out_disc_pos;    // optional: the legacy all_disc_pos.disc_pos, for oracle diffs
+    // >= 0: a clip record whose map_pos is more than near_clip bp from its site is written with
+    // an all-N sequence of the same length (qual kept). parse_transduction_clip_algnmt drops such
+    // records (NEARBY_CLIP) before it looks at the alignment, so only their bwa time changes.
+    // The record stays in place, so bwa's per-read-index tie-break and the length-based
+    // polyA/non-polyA split are unchanged. -1 (default) writes every sequence as it is.
+    long near_clip = -1;
 };
 
 struct TdGatherJob {
@@ -228,6 +234,7 @@ struct TdGatherJob {
     std::string out_clip_fastq;
     std::string out_disc_fa;
     std::string out_disc_pos;
+    long near_clip = -1;
     int threads = 1;
 };
 
@@ -458,6 +465,7 @@ inline bool fan_entry(const TdGatherEntry& E, const TdSites& S,
         if (dp) std::fclose(dp);
         return false;
     }
+    std::string nseq;
     for (const auto& chrom : S.chrom_order) {
         auto eit = ev.find(chrom);
         if (eit == ev.end()) continue;
@@ -477,9 +485,14 @@ inline bool fan_entry(const TdGatherEntry& E, const TdSites& S,
                 if (p->ref_end <= wbeg) continue;
                 const long idx = nc++;                    // burns even when !emit
                 if (!p->emit || !fq) continue;
+                const char* seq = p->seq.c_str();
+                if (E.near_clip >= 0 && std::labs(p->map_pos - C) > E.near_clip) {
+                    nseq.assign(p->seq.size(), 'N');
+                    seq = nseq.c_str();
+                }
                 std::fprintf(fq, "@%s~%ld~%c~%d~%ld~%ld~%zu\n%s\n+\n%s\n",
                              chrom.c_str(), p->map_pos, p->side, p->is_rc, C, idx, bi,
-                             p->seq.c_str(), p->qual.c_str());
+                             seq, p->qual.c_str());
                 ++st.n_fq;
             }
             auto alo = std::lower_bound(anchors.begin(), anchors.end(), wbeg - max_anchor_span,
@@ -852,7 +865,7 @@ inline bool run_td_gather(const std::vector<std::string>& bams, const std::strin
     E.tag = "td";
     E.sites_file = J.sites_file; E.extnd = J.extnd;
     E.out_clip_fastq = J.out_clip_fastq; E.out_disc_fa = J.out_disc_fa;
-    E.out_disc_pos = J.out_disc_pos;
+    E.out_disc_pos = J.out_disc_pos; E.near_clip = J.near_clip;
     return run_td_gather_multi(bams, reference, {E}, J.threads);
 }
 

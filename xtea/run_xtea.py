@@ -41,6 +41,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -544,6 +545,56 @@ def run_step(name, argv, logfh):
     log(f"step {name}: {dt:.1f}s (children peak RSS {_children_peak_gb():.2f} GB)")
 
 
+# Adjacent steps that read only what earlier steps wrote and write separate files, so they
+# may run at the same time. postF_all filters candidate_disc_filtered_cns2.txt into
+# pf_out (+ its .post_filtering.log); postF_hc filters the .high_confident list into hc_pf.
+# Neither reads the other's output; everything after them reads both.
+CONCURRENT_STEP_PAIRS = {("postF_all", "postF_hc")}
+
+
+def run_step_pair(name_a, argv_a, name_b, argv_b, logfh):
+    """Run two independent steps at once, logging as if they had run one after the other.
+
+    Step a writes to logfh as run_step does. Step b writes to an unnamed temporary file
+    that is copied into logfh after a ends, so the step log holds the same bytes in the
+    same order as the serial run, and the driver log and timing rows keep a-then-b order.
+    """
+    cmd_a = [sys.executable, XTEA_MAIN] + argv_a
+    cmd_b = [sys.executable, XTEA_MAIN] + argv_b
+    log(f"step: {name_a}")
+    logfh.write(f"\n=== STEP {name_a} ===\n{' '.join(cmd_a)}\n")
+    logfh.flush()
+    with tempfile.TemporaryFile() as side:
+        side.write(f"\n=== STEP {name_b} ===\n{' '.join(cmd_b)}\n".encode())
+        side.flush()
+        t0 = time.monotonic()
+        p_a = subprocess.Popen(cmd_a, cwd=str(HERE), stdout=logfh, stderr=subprocess.STDOUT)
+        p_b = subprocess.Popen(cmd_b, cwd=str(HERE), stdout=side, stderr=subprocess.STDOUT)
+        rc_b = p_b.wait()
+        dt_b = time.monotonic() - t0
+        rc_a = p_a.wait()
+        dt_a = time.monotonic() - t0
+        if rc_a != 0:
+            record_timing("step_FAILED", name_a, dt_a)
+            sys.exit(f"ERROR: step '{name_a}' failed (exit {rc_a}); see log.")
+        record_timing("step", name_a, dt_a)
+        log(f"step {name_a}: {dt_a:.1f}s (children peak RSS {_children_peak_gb():.2f} GB)")
+        log(f"step: {name_b}")
+        side.seek(0)
+        logfh.flush()
+        if hasattr(logfh, "buffer"):
+            shutil.copyfileobj(side, logfh.buffer)
+            logfh.buffer.flush()
+        else:
+            logfh.write(side.read().decode(errors="replace"))
+        logfh.flush()
+    if rc_b != 0:
+        record_timing("step_FAILED", name_b, dt_b)
+        sys.exit(f"ERROR: step '{name_b}' failed (exit {rc_b}); see log.")
+    record_timing("step", name_b, dt_b)
+    log(f"step {name_b}: {dt_b:.1f}s (children peak RSS {_children_peak_gb():.2f} GB)")
+
+
 def hc_pf_path(type_dir):
     """Path to a type's postF_hc raw-result file (round-2 post-filter output).
     Shared by build_type_steps (which writes it) and run_type_downstream /
@@ -595,7 +646,7 @@ def mosaic_path(type_dir):
 
 def build_type_steps(t, cfg, paths, dirs, opt,
                      n_cores=None, stop_after=None, start_from=None,
-                     n_cores_transduction=None):
+                     n_cores_transduction=None, n_cores_sibling=None):
     """Return the ordered list of (step_name, argv) for one MEI type.
 
     Mirrors the golden `run_xTEA_pipeline.sh` step chain exactly, parameterised,
@@ -621,6 +672,13 @@ def build_type_steps(t, cfg, paths, dirs, opt,
     this needs no runtime redistribution -- see the caller for the derivation.
     None means fall back to n_cores (unchanged behaviour).
 
+    n_cores_sibling overrides `-n` for the sibling step alone, for the same reason:
+    the sibling step follows a flanked type's transduction, and by then the
+    flankless types have usually finished, so the even split leaves cores idle.
+    The sibling's per-site work is sharded into n_jobs * 4 slices whose results
+    pool.map returns in input order, so its output does not depend on `-n`.
+    None means fall back to n_cores.
+
     stop_after truncates the returned list right after the named step (Phase C
     move A.2 uses stop_after="postF_hc": gene/genotype/gVCF run ONCE over the
     unified locus set instead of once per type -- see run_shared_tail).
@@ -639,6 +697,7 @@ def build_type_steps(t, cfg, paths, dirs, opt,
     fflank = paths["flank"]
     nc = str(opt.cores if n_cores is None else n_cores)
     nc_td = nc if n_cores_transduction is None else str(n_cores_transduction)
+    nc_sib = nc if n_cores_sibling is None else str(n_cores_sibling)
     steps = []
     # SVA needs --sva on the clip/disc/cns steps (it selects the SVA family bundle ->
     # annotation_extend=200 for the mate-in-repeat test), exactly as the golden
@@ -741,7 +800,7 @@ def build_type_steps(t, cfg, paths, dirs, opt,
     steps.append(("sibling", user_specific + [
         "--sibling", "--cr", str(opt.nfclip), "--nd", str(opt.nfdisc),
         "-b", bam_list, "-p", dirs["tmp_td"], "--fflank", fflank,
-        "--flklen", str(opt.flklen), "-n", nc, "-i", cns2_out,
+        "--flklen", str(opt.flklen), "-n", nc_sib, "-i", cns2_out,
         "-r", paths["cns"], "--ref", ref, "--input2", raw_disc,
         "--rtype", rtype, "-a", paths["annotation1"], "--blacklist", cfg["blacklist"],
         "-o", sib_out] + tumor_purity_args))
@@ -884,7 +943,7 @@ def build_shared_tail_steps(cfg, merged_dir, opt, sf_merged_hcpf, sf_type_map, s
 
 
 def run_type_downstream(ctx, cfg, opt, n_cores, logfh, stop_after=None,
-                        n_cores_transduction=None, start_from=None):
+                        n_cores_transduction=None, start_from=None, n_cores_sibling=None):
     """Run one MEI type's downstream step chain (serial *within* the type).
 
     The chain (cns_filter -> transduction -> sibling -> postF x2 -> gene ->
@@ -918,11 +977,21 @@ def run_type_downstream(ctx, cfg, opt, n_cores, logfh, stop_after=None,
         + (f", from {start_from}" if start_from else "")
         + (f", through {stop_after}" if stop_after else "")
         + ") ===")
-    for name, argv in build_type_steps(t, cfg, paths, dirs, opt,
-                                       n_cores=n_cores, stop_after=stop_after,
-                                       n_cores_transduction=n_cores_transduction,
-                                       start_from=start_from):
+    steps = build_type_steps(t, cfg, paths, dirs, opt,
+                             n_cores=n_cores, stop_after=stop_after,
+                             n_cores_transduction=n_cores_transduction,
+                             n_cores_sibling=n_cores_sibling,
+                             start_from=start_from)
+    i = 0
+    while i < len(steps):
+        name, argv = steps[i]
+        if i + 1 < len(steps) and (name, steps[i + 1][0]) in CONCURRENT_STEP_PAIRS:
+            name_b, argv_b = steps[i + 1]
+            run_step_pair(f"{t}:{name}", argv, f"{t}:{name_b}", argv_b, logfh)
+            i += 2
+            continue
         run_step(f"{t}:{name}", argv, logfh)
+        i += 1
     if stop_after is not None and stop_after not in TERMINAL_TYPE_STEPS:
         return None
     if stop_after == "postF_mosaic":
@@ -2334,42 +2403,52 @@ def main():
             for d in ("type", "tmp", "tmp_cns", "tmp_td"):
                 Path(dirs[d]).mkdir(parents=True, exist_ok=True)
 
-            log(f"=== type {t} (rtype {spec['rtype']}): candidate lists ===")
-            # A1: write candidate_list_from_clip.txt natively from the scan pass.
-            if opt.scan_clip and not opt.dry_run:
-                clip_out = str(type_dir / "candidate_list_from_clip.txt")
-                nsites, nmasked = scan_adapter.write_clip_candidate_list(
-                    realign_tsv, t, clip_out, min_clip=opt.scan_min_clip,
-                    region_mask=the_region_mask)
-                log(f"{t}:clip (xtea-scan) wrote {nsites} candidate positions -> {clip_out}"
-                    + (f" ({nmasked} dropped by --region-mask, "
-                       f"{100.0 * nmasked / max(1, nsites + nmasked):.1f}%)" if nmasked else ""))
-
-            # A2: write candidate_list_from_disc.txt natively from the disc-pos stream.
-            if opt.scan_disc and not opt.dry_run:
-                clip_out = str(type_dir / "candidate_list_from_clip.txt")
-                disc_out = str(type_dir / "candidate_list_from_disc.txt")
-                iextend, std_var, disc_cutoff, i_rlth, b_with_chr = disc_params
-                # b_tumor MUST be threaded through: without it disc_adapter defaults to
-                # False and applies master's germline retention formulas to a tumor run
-                # (both the effective-disc rule and the raw-disc half-cutoff), leaving
-                # its tumor branches dead. Same class of omission as the purity scaling
-                # above -- the scan path bypasses master's automatic parameter setup, so
-                # every tumor-gated decision has to be handed over explicitly.
-                # PEAK_WINDOW 100 -> 30 under --mosaic. Master narrows the same window for
-                # BOTH mosaic and somatic (x_TEA_main.py:433-435, a local in the deleted -D
-                # branch -- NOT global_values.PEAK_WINDOW, which nothing reads). A 100 bp
-                # window merges neighbouring clip peaks; at mosaic's depth that fuses a real
-                # low-AF insertion into an adjacent germline peak and the call is lost as a
-                # duplicate rather than reported.
-                disc_adapter.run_disc_from_scan(
-                    clip_out, disc_out, disc_arrays, paths["annotation"], t,
-                    iextend, std_var, disc_cutoff, i_rlth, dirs["tmp"],
-                    b_with_chr=b_with_chr, b_tumor=opt.tumor,
-                    peak_window=(30 if getattr(opt, "mosaic", False) else 100),
-                    log=lambda m: log(m))
-
             type_ctx.append((t, spec, paths, dirs, type_dir))
+
+        # Clip step: candidate_list_from_clip.txt natively from the scan pass; disc step:
+        # candidate_list_from_disc.txt natively from the disc-pos stream. The types share
+        # no files, so they run in one worker process each; the log keeps type order.
+        b_clip = bool(opt.scan_clip and not opt.dry_run)
+        b_disc = bool(opt.scan_disc and not opt.dry_run)
+        # b_tumor MUST be threaded through: without it disc_adapter defaults to
+        # False and applies master's germline retention formulas to a tumor run
+        # (both the effective-disc rule and the raw-disc half-cutoff), leaving
+        # its tumor branches dead. Same class of omission as the purity scaling
+        # above -- the scan path bypasses master's automatic parameter setup, so
+        # every decision that depends on b_tumor has to be handed over explicitly.
+        # PEAK_WINDOW 100 -> 30 under --mosaic. Master narrows the same window for
+        # BOTH mosaic and somatic (x_TEA_main.py:433-435, a local in the deleted -D
+        # branch -- NOT global_values.PEAK_WINDOW, which nothing reads). A 100 bp
+        # window merges neighbouring clip peaks; at mosaic's depth that fuses a real
+        # low-AF insertion into an adjacent germline peak and the call is lost as a
+        # duplicate rather than reported.
+        cand_jobs = []
+        for (t, spec, paths, dirs, type_dir) in type_ctx:
+            cand_jobs.append((
+                realign_tsv, t, str(type_dir / "candidate_list_from_clip.txt"),
+                str(type_dir / "candidate_list_from_disc.txt"), b_clip, b_disc,
+                opt.scan_min_clip, paths["annotation"], disc_params, dirs["tmp"],
+                opt.tumor, (30 if getattr(opt, "mosaic", False) else 100)))
+        cand_shared = (disc_arrays, the_region_mask)
+        n_cand_workers = min(len(cand_jobs), max(1, int(opt.cores or 1)))
+        if (b_clip or b_disc) and n_cand_workers > 1:
+            with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=n_cand_workers,
+                    initializer=disc_adapter.init_candidate_worker,
+                    initargs=cand_shared) as ex:
+                cand_futs = [ex.submit(disc_adapter.candidate_lists_one_type, *job)
+                             for job in cand_jobs]
+                for (t, spec, paths, dirs, type_dir), fut in zip(type_ctx, cand_futs):
+                    log(f"=== type {t} (rtype {spec['rtype']}): candidate lists ===")
+                    for m in fut.result():
+                        log(m)
+        else:
+            disc_adapter.init_candidate_worker(*cand_shared)
+            for (t, spec, paths, dirs, type_dir), job in zip(type_ctx, cand_jobs):
+                log(f"=== type {t} (rtype {spec['rtype']}): candidate lists ===")
+                if b_clip or b_disc:
+                    for m in disc_adapter.candidate_lists_one_type(*job):
+                        log(m)
 
         # --- Native cns collection: fetch each type's candidate windows with the BAM index,
         # collect + realign, and emit the temp SAMs cns_filter then reuses via the bypass. The
@@ -2511,19 +2590,23 @@ def main():
             td_types = [ctx for ctx in type_ctx if REP_TYPES[ctx[0]].get("flank")]
             dcores_td = max(1, opt.cores // len(td_types)) if td_types else dcores
             log(f"=== Phase 2: {len(type_ctx)} per-type downstreams CONCURRENT "
-                f"(n={dcores} each; transduction n={dcores_td} for "
-                f"{len(td_types)} flanked type(s), n=1 for the rest) ===")
+                f"(n={dcores} each; transduction and sibling n={dcores_td} for "
+                f"{len(td_types)} flanked type(s), transduction n=1 for the rest) ===")
 
             def _worker(ctx, start_from, stop_after, mode):
                 t = ctx[0]
                 nc_td = dcores_td if REP_TYPES[t].get("flank") else 1
+                # The sibling step runs after this type's transduction, when the
+                # flankless types are mostly done: give it the transduction split too.
+                nc_sib = dcores_td if REP_TYPES[t].get("flank") else None
                 tlog = sample_root / f"{opt.sample}_{t}.steps.log"
                 # Append on the second wave: a fresh "w" would truncate wave 1's log.
                 with open(tlog, mode) as tfh:
                     return run_type_downstream(ctx, cfg, opt, dcores, tfh,
                                                stop_after=stop_after,
                                                start_from=start_from,
-                                               n_cores_transduction=nc_td)
+                                               n_cores_transduction=nc_td,
+                                               n_cores_sibling=nc_sib)
 
             def _timed_family_assign():
                 # "step", not phase, for the same reason as the gather: it runs on a worker
@@ -2564,13 +2647,17 @@ def main():
                 """
                 t = ctx[0]
                 nc_td = dcores_td if REP_TYPES[t].get("flank") else 1
+                # The sibling step runs after this type's transduction, when the
+                # flankless types are mostly done: give it the transduction split too.
+                nc_sib = dcores_td if REP_TYPES[t].get("flank") else None
                 tlog = sample_root / f"{opt.sample}_{t}.steps.log"
                 with open(tlog, "w") as tfh:
                     try:
                         run_type_downstream(ctx, cfg, opt, dcores, tfh,
                                             stop_after=waves[0][1],
                                             start_from=waves[0][0],
-                                            n_cores_transduction=nc_td)
+                                            n_cores_transduction=nc_td,
+                                            n_cores_sibling=nc_sib)
                     except BaseException:
                         # Nobody may be left waiting on a family that died -- see
                         # StagedBarrier's FAILURE note.
@@ -2580,7 +2667,8 @@ def main():
                     return run_type_downstream(ctx, cfg, opt, dcores, tfh,
                                                stop_after=waves[1][1],
                                                start_from=waves[1][0],
-                                               n_cores_transduction=nc_td)
+                                               n_cores_transduction=nc_td,
+                                               n_cores_sibling=nc_sib)
 
             with phase("downstream_parallel"):
                 if b_staged:
