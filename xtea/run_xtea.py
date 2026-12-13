@@ -666,6 +666,17 @@ class PrestartedStep:
         self.side.close()
         return rc, dt
 
+    def kill(self):
+        """End the process at once, without waiting for its setup to finish."""
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        self.side.close()
+
     def abort(self):
         """End the waiting process without letting it start (end of file on its stdin)."""
         try:
@@ -679,6 +690,20 @@ class PrestartedStep:
             self.proc.kill()
             self.proc.wait()
         self.side.close()
+
+
+@contextlib.contextmanager
+def killed_on_error(get_h):
+    """Kill the PrestartedStep get_h() returns (if any) when the block raises: the step it
+    waits for will never run. get_h is called only then, so a step started inside the
+    block is covered too."""
+    try:
+        yield
+    except BaseException:
+        h = get_h()
+        if h is not None:
+            h.kill()
+        raise
 
 
 def run_prestarted(handles, logfh):
@@ -1576,7 +1601,15 @@ def run_td_gather_driver(type_ctx, cfg, opt, sample_root, cns_extnd, logfh,
     return len(entries)
 
 
-def run_shared_tail(cfg, opt, sample_root, hc_pf_paths, bam_list, logfh):
+def shared_gene_argv(cfg, opt, sample_root, bam_list):
+    """The shared tail's gene step argv, as run_shared_tail will build it."""
+    merged_dir = str(sample_root / "merged")
+    return dict(build_shared_tail_steps(
+        cfg, merged_dir, opt, hc_pf_path(merged_dir), f"{merged_dir}/locus_type_map.tsv",
+        str(sample_root / f"{opt.sample}.vcf"), bam_list, 0))["gene"]
+
+
+def run_shared_tail(cfg, opt, sample_root, hc_pf_paths, bam_list, logfh, gene_early=None):
     """Phase C move A.2: resolve the unified locus set from every type's postF_hc
     output (locus_table.assign_and_write), then run gene -> genotype -> gVCF ONCE
     over it instead of once per type. gVCF fans out per-record (via --type-map)
@@ -1584,6 +1617,10 @@ def run_shared_tail(cfg, opt, sample_root, hc_pf_paths, bam_list, logfh):
     single deliverable merged VCF at sample_root/{sample}.vcf (same location/
     contract as move A.1's post-hoc merge, now produced directly in this one
     pass instead of a second conflict-resolving merge step).
+
+    gene_early is a PrestartedStep for the gene step (its GFF3 load ran during the
+    per-type chains), or None; it is released when its argv and environment still match,
+    and otherwise ended and the step run afresh.
     """
     merged_dir = str(sample_root / "merged")
     Path(merged_dir).mkdir(parents=True, exist_ok=True)
@@ -1621,6 +1658,10 @@ def run_shared_tail(cfg, opt, sample_root, hc_pf_paths, bam_list, logfh):
     for name, argv in build_shared_tail_steps(cfg, merged_dir, opt, sf_merged_hcpf, sf_type_map,
                                               str(sample_root / f"{opt.sample}.vcf"),
                                               bam_list, rtypes_bitmask):
+        if name == "gene" and gene_early is not None:
+            h, gene_early = gene_early, None
+            if run_prestarted([(h, f"shared:{name}", argv)], logfh):
+                continue
         run_step(f"shared:{name}", argv, logfh)
 
     merged_vcf = str(sample_root / f"{opt.sample}.vcf")
@@ -2739,6 +2780,7 @@ def main():
         # --global-barrier is the old serialized form, kept because it is the arm the
         # measured numbers in run_td_gather_driver were taken on.
         b_staged = len(waves) > 1 and not getattr(opt, "global_barrier", False)
+        gene_early = None   # PrestartedStep for the shared tail's gene step
         if opt.dry_run:
             merged_dir = str(sample_root / "merged")
             rtypes_bitmask = 0
@@ -2874,7 +2916,18 @@ def main():
                                                n_cores_transduction=nc_td,
                                                n_cores_sibling=nc_sib)
 
-            with phase("downstream_parallel"):
+            def _prestart_gene():
+                """Start the shared tail's gene step, held after its GFF3 load, once the
+                first family's chain has finished and freed its cores while the others run
+                on. Started at the phase's start, its single-core load competes with the
+                flanked transductions for the busiest cores of the phase."""
+                if prestart_enabled(opt) and cfg.get("gene_gff3"):
+                    return PrestartedStep(
+                        "shared:gene", shared_gene_argv(cfg, opt, sample_root, bam_list),
+                        os.environ)
+                return None
+
+            with phase("downstream_parallel"), killed_on_error(lambda: gene_early):
                 if b_staged:
                     log("=== barrier: STAGED (per-family; only the assignment joins) ===")
                     if b_td_gather_driver:
@@ -2896,11 +2949,14 @@ def main():
                     with concurrent.futures.ThreadPoolExecutor(
                             max_workers=len(type_ctx)) as ex:
                         futs = {ex.submit(_worker_staged, ctx): ctx[0] for ctx in type_ctx}
-                        for fut in concurrent.futures.as_completed(futs):
+                        for n_done, fut in enumerate(
+                                concurrent.futures.as_completed(futs), 1):
                             t = futs[fut]
                             v = fut.result()   # re-raises any step failure (SystemExit) here
                             if v:
                                 hc_pf_paths[t] = v
+                            if n_done < len(futs):
+                                gene_early = gene_early or _prestart_gene()
                 else:
                     if len(waves) > 1:
                         log("=== barrier: GLOBAL (--global-barrier; every family waits "
@@ -2929,11 +2985,14 @@ def main():
                                 max_workers=len(type_ctx)) as ex:
                             futs = {ex.submit(_worker, ctx, start_from, stop_after, mode): ctx[0]
                                     for ctx in type_ctx}
-                            for fut in concurrent.futures.as_completed(futs):
+                            for n_done, fut in enumerate(
+                                    concurrent.futures.as_completed(futs), 1):
                                 t = futs[fut]
                                 v = fut.result()   # re-raises any step failure (SystemExit)
                                 if v:
                                     hc_pf_paths[t] = v
+                                if wi == len(waves) - 1 and n_done < len(futs):
+                                    gene_early = gene_early or _prestart_gene()
         else:
             with phase("downstream_serial"):
                 for wi, (start_from, stop_after) in enumerate(waves):
@@ -2965,8 +3024,11 @@ def main():
 
         # --- Phase 3: shared tail, run ONCE (Phase C move A.2) ---
         if not opt.dry_run and hc_pf_paths:
-            with phase("shared_tail"):
-                run_shared_tail(cfg, opt, sample_root, hc_pf_paths, bam_list, logfh)
+            with phase("shared_tail"), killed_on_error(lambda: gene_early):
+                run_shared_tail(cfg, opt, sample_root, hc_pf_paths, bam_list, logfh,
+                                gene_early=gene_early)
+        elif gene_early is not None:
+            gene_early.kill()
 
     if not opt.dry_run and not opt.keep_intermediates:
         cleanup_successful_run(sample_root, opt.sample)

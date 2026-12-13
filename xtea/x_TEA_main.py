@@ -947,8 +947,16 @@ if __name__ == '__main__':
         i_user_extnd = options.extend
         if i_user_extnd>iextnd:
             iextnd=i_user_extnd
-        gff.load_gene_annotation_with_extnd(iextnd, gff.chrms_of_results(sf_input))
-        gff.index_gene_annotation_interval_tree()
+        if os.environ.get(step_gate.GATE_ENV) == "stdin":
+            # Started ahead of its turn: the input does not exist yet, so load every
+            # chromosome. Hits on the input's chromosomes are the same as from the load
+            # restricted to them (see load_gene_annotation_with_extnd).
+            gff.load_gene_annotation_with_extnd(iextnd)
+            gff.index_gene_annotation_interval_tree()
+            step_gate.wait_go()  # the merged call list is read from here on
+        else:
+            gff.load_gene_annotation_with_extnd(iextnd, gff.chrms_of_results(sf_input))
+            gff.index_gene_annotation_interval_tree()
         gff.annotate_results(sf_input, sf_output)
 
     # this step needs to retrieve the seqs of mate reads
