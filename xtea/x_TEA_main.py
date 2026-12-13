@@ -27,6 +27,7 @@ from x_igv import *
 from x_gvcf import *
 import x_genotype_lik
 from x_orphan_transduction import *
+import step_gate
 #
 ####
 ##parse the options
@@ -563,6 +564,7 @@ if __name__ == '__main__':
                 sf_tmp_slct=sf_raw_disc+".slct"
                 i_min_copy_len = 225
                 xannotation = xtransduction.prep_annotation_interval_tree(sf_rmsk, i_min_copy_len)
+                step_gate.wait_go()  # cns_filter's output is read from here on
                 xtransduction.re_slct_with_clip_raw_disc_sites(sf_raw_disc, sf_candidate_list, n_disc_cutoff, xannotation,
                                              i_rep_type, b_tumor, sf_tmp_slct)
                 #now for the selected sites, re-evaluate each one
@@ -598,6 +600,7 @@ if __name__ == '__main__':
                 xorphan.update_high_confident_callset(sf_ori_hc, sf_updated_cns, sf_new_hc)
 ####
             else:#rename the two files generated in previous step
+                step_gate.wait_go()
                 copyfile(sf_candidate_list, sf_output)
                 sf_ori_hc = sf_candidate_list + global_values.HIGH_CONFIDENT_SUFFIX
                 sf_new_hc=sf_output+global_values.HIGH_CONFIDENT_SUFFIX
@@ -659,6 +662,7 @@ if __name__ == '__main__':
             i_min_copy_len = 225
             xorphan.set_boundary_extend(mean_is)
             xannotation = xorphan.prep_annotation_interval_tree(sf_rmsk, i_min_copy_len)
+            step_gate.wait_go()  # transduction's output is read from here on
             # 2. Call orphan "sibling" transdcution from non_existing list
             b_with_original = False
             sf_tmp_slct2 = sf_raw_disc + ".slct2"
@@ -682,6 +686,7 @@ if __name__ == '__main__':
             xorphan.append_to_existing_list(sf_sibling_TD, sf_pre_step_out+global_values.HIGH_CONFIDENT_SUFFIX,
                                             m_failed_ori_td)
         else:
+            step_gate.wait_go()
             if os.path.isfile(sf_pre_step_out)==True:#do td filtering only
                 b_force = False
                 rcd, basic_rcd = automatic_gnrt_parameters(sf_bam_list, sf_reference, s_working_folder, n_jobs, b_force,
@@ -783,6 +788,7 @@ if __name__ == '__main__':
         i_min_copy_len=225 #when check whether fall in repeat region, require the minimum copy length
         b_pf_mosaic=options.postFmosaic
         if b_pf_mosaic is True:#for mosaic events
+            step_gate.wait_go()
             xpf_mosic = MosaicCaller(s_working_folder, n_jobs)
             xpf_mosic.run_call_mosaic(sf_xtea_rslt, sf_rmsk, i_min_copy_len, i_rep_type, sf_black_list, sf_new_out,
                                       options.germline_hc)

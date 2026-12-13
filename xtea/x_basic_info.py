@@ -299,13 +299,17 @@ class X_BasicInfo():
     ####save the basic information to file
     #each line in format: bam_name, f_ave_cov, rlth, mean_is, std_var
     def dump_basic_info_to_file(self, m_sample_info, sf_out):#
-        with open(sf_out, "w") as fout_info:
+        # Written under a temporary name and renamed, so a step reading the file while
+        # another step of the same folder writes it sees the old or the whole new file.
+        sf_tmp = "{0}.tmp{1}".format(sf_out, os.getpid())
+        with open(sf_tmp, "w") as fout_info:
             for sbam in m_sample_info:
                 rcd=m_sample_info[sbam]
                 fout_info.write(sbam)
                 for s_fld in rcd:
                     fout_info.write("\t"+str(s_fld))
                 fout_info.write("\n")
+        os.replace(sf_tmp, sf_out)
 
     #load the basic information from file
     def load_basic_info_from_file(self, sf_basic_info):

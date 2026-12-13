@@ -53,6 +53,7 @@ import family_params
 import global_values
 import locus_table
 import region_mask
+import step_gate
 
 HERE = Path(__file__).resolve().parent
 XTEA_MAIN = str(HERE / "x_TEA_main.py")
@@ -595,6 +596,120 @@ def run_step_pair(name_a, argv_a, name_b, argv_b, logfh):
     log(f"step {name_b}: {dt_b:.1f}s (children peak RSS {_children_peak_gb():.2f} GB)")
 
 
+# Steps whose process may be started before its predecessor finishes (see PrestartedStep).
+# Each calls step_gate.wait_go() after its input-independent setup and before it reads any
+# file an earlier step of its chain writes; a step not listed here is never started early.
+PRESTART_STEPS = frozenset({"transduction", "sibling", "postF_all", "postF_hc"})
+
+
+def prestart_enabled(opt):
+    """Whether run_type_downstream may start a step ahead of time. Needs the driver's basic
+    info in the environment: without it each early step would sample the BAM itself while
+    its predecessor runs. XTEA_STEP_PRESTART=0 turns it off."""
+    from x_basic_info import PRECOMPUTED_ENV
+    return (not opt.dry_run and os.environ.get(PRECOMPUTED_ENV)
+            and os.environ.get("XTEA_STEP_PRESTART", "1") != "0")
+
+
+class PrestartedStep:
+    """A step process started before its predecessor finishes, held before it reads its inputs.
+
+    The process runs its imports, parameter setup and repeat annotation load, then blocks in
+    step_gate.wait_go() until go() writes one byte to its stdin. Its output goes to a
+    temporary file that finish() copies into the step log after it ends, so the log holds
+    the same bytes in the same order as a step started at its turn. The step's timing row
+    counts from go().
+
+    go() refuses (and the caller runs the step afresh) when the process has already exited,
+    or when the environment it was started with differs from the driver's environment at
+    go time, since a step started at its turn would have seen the latter.
+    """
+
+    def __init__(self, name, argv, env):
+        self.name, self.argv, self.env = name, list(argv), dict(env)
+        self.cmd = [sys.executable, XTEA_MAIN] + self.argv
+        self.side = tempfile.TemporaryFile()
+        child_env = dict(self.env)
+        child_env[step_gate.GATE_ENV] = "stdin"
+        self.proc = subprocess.Popen(self.cmd, cwd=str(HERE), stdin=subprocess.PIPE,
+                                     stdout=self.side, stderr=subprocess.STDOUT, env=child_env)
+        self.t0 = None
+
+    def ready(self, argv):
+        return (list(argv) == self.argv and dict(os.environ) == self.env
+                and self.proc.poll() is None)
+
+    def go(self):
+        try:
+            self.proc.stdin.write(step_gate.GO_BYTE)
+            self.proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            # It exited before reading the byte, so it did nothing past its setup.
+            self.abort()
+            return False
+        self.t0 = time.monotonic()
+        return True
+
+    def finish(self, logfh):
+        """Wait, copy the output into logfh after the step header; return (rc, seconds)."""
+        rc = self.proc.wait()
+        dt = time.monotonic() - self.t0
+        logfh.write(f"\n=== STEP {self.name} ===\n{' '.join(self.cmd)}\n")
+        logfh.flush()
+        self.side.seek(0)
+        if hasattr(logfh, "buffer"):
+            shutil.copyfileobj(self.side, logfh.buffer)
+            logfh.buffer.flush()
+        else:
+            logfh.write(self.side.read().decode(errors="replace"))
+        logfh.flush()
+        self.side.close()
+        return rc, dt
+
+    def abort(self):
+        """End the waiting process without letting it start (end of file on its stdin)."""
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            # A held process exits once its setup is done and it sees end of file.
+            self.proc.wait(timeout=None if self.t0 is None else 0)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.side.close()
+
+
+def run_prestarted(handles, logfh):
+    """Release one step, or a CONCURRENT_STEP_PAIRS pair, started with PrestartedStep, and
+    record it as run_step / run_step_pair would. handles is a list of
+    (PrestartedStep or None, name, argv). Returns False, having released nothing and ended
+    every handle, unless every handle is ready; the caller then runs the steps afresh."""
+    if not all(h is not None and h.ready(argv) for h, name, argv in handles):
+        for h, name, argv in handles:
+            if h is not None:
+                h.abort()
+        return False
+    started = []
+    for h, name, argv in handles:
+        if not h.go():
+            h = PrestartedStep(name, argv, os.environ)
+            h.go()
+        started.append(h)
+    log(f"step: {started[0].name}")
+    results = [h.finish(logfh) for h in started]
+    for i, (h, (rc, dt)) in enumerate(zip(started, results)):
+        if i:
+            log(f"step: {h.name}")
+        if rc != 0:
+            record_timing("step_FAILED", h.name, dt)
+            sys.exit(f"ERROR: step '{h.name}' failed (exit {rc}); see log.")
+        record_timing("step", h.name, dt)
+        log(f"step {h.name}: {dt:.1f}s (children peak RSS {_children_peak_gb():.2f} GB)")
+    return True
+
+
 def hc_pf_path(type_dir):
     """Path to a type's postF_hc raw-result file (round-2 post-filter output).
     Shared by build_type_steps (which writes it) and run_type_downstream /
@@ -943,7 +1058,8 @@ def build_shared_tail_steps(cfg, merged_dir, opt, sf_merged_hcpf, sf_type_map, s
 
 
 def run_type_downstream(ctx, cfg, opt, n_cores, logfh, stop_after=None,
-                        n_cores_transduction=None, start_from=None, n_cores_sibling=None):
+                        n_cores_transduction=None, start_from=None, n_cores_sibling=None,
+                        prestarted=None):
     """Run one MEI type's downstream step chain (serial *within* the type).
 
     The chain (cns_filter -> transduction -> sibling -> postF x2 -> gene ->
@@ -970,6 +1086,9 @@ def run_type_downstream(ctx, cfg, opt, n_cores, logfh, stop_after=None,
     A wave that stops somewhere other than a recognised terminal step (i.e. an
     intermediate wave) returns None: there is no artifact to hand back yet, and
     warning about a "missing" VCF that was never meant to exist would be noise.
+
+    prestarted maps a step name to a PrestartedStep the caller started for it; it is used
+    only if its argv and environment match what this call would run, and ended otherwise.
     """
     (t, spec, paths, dirs, type_dir) = ctx
     log(f"=== type {t} (rtype {spec['rtype']}): downstream (n={n_cores}"
@@ -982,16 +1101,37 @@ def run_type_downstream(ctx, cfg, opt, n_cores, logfh, stop_after=None,
                              n_cores_transduction=n_cores_transduction,
                              n_cores_sibling=n_cores_sibling,
                              start_from=start_from)
+    groups = []
     i = 0
     while i < len(steps):
-        name, argv = steps[i]
-        if i + 1 < len(steps) and (name, steps[i + 1][0]) in CONCURRENT_STEP_PAIRS:
-            name_b, argv_b = steps[i + 1]
-            run_step_pair(f"{t}:{name}", argv, f"{t}:{name_b}", argv_b, logfh)
+        if i + 1 < len(steps) and (steps[i][0], steps[i + 1][0]) in CONCURRENT_STEP_PAIRS:
+            groups.append(steps[i:i + 2])
             i += 2
-            continue
-        run_step(f"{t}:{name}", argv, logfh)
-        i += 1
+        else:
+            groups.append(steps[i:i + 1])
+            i += 1
+    # While one group runs, the next group's PRESTART_STEPS are started and held at their
+    # wait_go(), so their setup overlaps this group (see PrestartedStep).
+    pre = dict(prestarted or {})
+    b_prestart = prestart_enabled(opt)
+    try:
+        for gi, group in enumerate(groups):
+            if b_prestart and gi + 1 < len(groups):
+                for name, argv in groups[gi + 1]:
+                    if name in PRESTART_STEPS and name not in pre:
+                        pre[name] = PrestartedStep(f"{t}:{name}", argv, os.environ)
+            handles = [(pre.pop(name, None), f"{t}:{name}", argv) for name, argv in group]
+            if any(h is not None for h, _, _ in handles) and run_prestarted(handles, logfh):
+                continue
+            if len(group) == 2:
+                (name, argv), (name_b, argv_b) = group
+                run_step_pair(f"{t}:{name}", argv, f"{t}:{name_b}", argv_b, logfh)
+            else:
+                name, argv = group[0]
+                run_step(f"{t}:{name}", argv, logfh)
+    finally:
+        for h in pre.values():
+            h.abort()
     if stop_after is not None and stop_after not in TERMINAL_TYPE_STEPS:
         return None
     if stop_after == "postF_mosaic":
@@ -2454,6 +2594,7 @@ def main():
         # collect + realign, and emit the temp SAMs cns_filter then reuses via the bypass. The
         # candidate windows of all types are unioned and merged, so overlapping ones are read once
         # rather than once per type. ---
+        early_steps = {}   # type -> PrestartedStep for its transduction step
         if opt.cns_emit_scan and not opt.dry_run:
             manifest_path = str(sample_root / "cns_manifest.txt")
             with open(manifest_path, "w") as mf:
@@ -2494,8 +2635,32 @@ def main():
                 log(f"[resume] cns_emit: reusing {len(emit_outputs)} emitted SAM(s)")
                 record_timing("phase", "cns_emit_RESUMED", 0.0)
             else:
-                with phase("cns_emit"):
-                    subprocess.run(cns_cmd, check=True)
+                # The flanked types' transduction steps run their setup while cns_emit and
+                # cns_filter run, when the one-wave concurrent chain below will take them
+                # (run_type_downstream checks the argv and environment before using one).
+                b_one_wave = not (getattr(opt, "locus_universe", False)
+                                  or getattr(opt, "td_gather_driver", False)
+                                  or (getattr(opt, "family_assign_early", False)
+                                      and len(type_ctx) > 1))
+                if opt.parallel_downstream and len(type_ctx) > 1 and b_one_wave and \
+                        prestart_enabled(opt):
+                    td_n = sum(1 for c in type_ctx if REP_TYPES[c[0]].get("flank"))
+                    td_env = dict(os.environ, XTEA_CNS_PRECOMPUTED_ALIGN="1")
+                    for (t, spec, paths, dirs, type_dir) in type_ctx:
+                        if not REP_TYPES[t].get("flank"):
+                            continue
+                        nc = max(1, opt.cores // td_n)
+                        argv = dict(build_type_steps(
+                            t, cfg, paths, dirs, opt, n_cores=max(1, opt.cores // len(type_ctx)),
+                            n_cores_transduction=nc, n_cores_sibling=nc))["transduction"]
+                        early_steps[t] = PrestartedStep(f"{t}:transduction", argv, td_env)
+                try:
+                    with phase("cns_emit"):
+                        subprocess.run(cns_cmd, check=True)
+                except BaseException:
+                    for h in early_steps.values():
+                        h.abort()
+                    raise
                 mark_phase_done(sample_root, "cns_emit", emit_fp, emit_outputs)
             os.environ["XTEA_CNS_PRECOMPUTED_ALIGN"] = "1"
 
@@ -2601,12 +2766,15 @@ def main():
                 nc_sib = dcores_td if REP_TYPES[t].get("flank") else None
                 tlog = sample_root / f"{opt.sample}_{t}.steps.log"
                 # Append on the second wave: a fresh "w" would truncate wave 1's log.
+                early = early_steps.pop(t, None)
                 with open(tlog, mode) as tfh:
                     return run_type_downstream(ctx, cfg, opt, dcores, tfh,
                                                stop_after=stop_after,
                                                start_from=start_from,
                                                n_cores_transduction=nc_td,
-                                               n_cores_sibling=nc_sib)
+                                               n_cores_sibling=nc_sib,
+                                               prestarted=({"transduction": early}
+                                                           if early else None))
 
             def _timed_family_assign():
                 # "step", not phase, for the same reason as the gather: it runs on a worker
@@ -2753,6 +2921,11 @@ def main():
                                                 start_from=start_from)
                         if v:
                             hc_pf_paths[t] = v
+
+        # A transduction started early that no chain took (another downstream form ran).
+        for h in early_steps.values():
+            h.abort()
+        early_steps.clear()
 
         # --- Phase 3: shared tail, run ONCE (Phase C move A.2) ---
         if not opt.dry_run and hc_pf_paths:
