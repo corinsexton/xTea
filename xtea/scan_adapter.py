@@ -69,7 +69,7 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
                      threads=8, bwa=None, region=None, logfh=None,
                      disc_pos_out=None, disc_threshold=None, bed_by_family=None,
                      bwa_threads=None, clip_sites_out=None, mosaic_polya=False,
-                     realign_min_clip=None):
+                     realign_min_clip=None, rmsk_by_family=None):
     """Run one xtea-scan pass: clip-detect + concurrent realign to all families.
 
     cns_by_family: {"LINE1": path, "ALU": path, "SVA": path} (any subset).
@@ -87,6 +87,11 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
     the A2 disc adapter -- so all BAM reading happens in this one scan. Set a low
     disc_threshold so the stream is a superset of what master's 100 kb same-chrom
     test counts (the adapter re-applies the exact threshold).
+
+    rmsk_by_family: {"ALU": (rmsk_out_path, extnd), ...}, the same mate-in-repeat intervals as
+    bed_by_family, but xtea-scan reads the RepeatMasker .out itself and widens each interval by
+    extnd, so no BED has to be written first (out_to_bed's conversion, done natively). A family
+    goes in one of the two maps, not both.
 
     realign_min_clip (germline only): realign only the clip reads at positions holding at
     least this many clipped reads. write_clip_candidate_list(min_clip=N) keeps a position only
@@ -117,6 +122,11 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
             cmd += ["--alu-bed", str(bed_by_family["ALU"])]
         if "SVA" in bed_by_family:
             cmd += ["--sva-bed", str(bed_by_family["SVA"])]
+    if rmsk_by_family:
+        for fam, flag in (("LINE1", "l1"), ("ALU", "alu"), ("SVA", "sva")):
+            if fam in rmsk_by_family:
+                out_path, extnd = rmsk_by_family[fam]
+                cmd += [f"--{flag}-rmsk", str(out_path), f"--{flag}-rmsk-extnd", str(int(extnd))]
     # Mosaic (MOSAIC_PLAN M.1) needs two things this pass does not otherwise produce: the RAW
     # per-position clip counts it thresholds on, and the polyA tally that separates a mosaic
     # insertion from background at 1-5% VAF. Both are opt-in, so a germline pass is unchanged --

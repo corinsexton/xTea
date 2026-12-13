@@ -2415,14 +2415,15 @@ def main():
             # non-requested family's BED is available here; for requested families this
             # resolves to exactly the same path as type_paths[t]["annotation"], which is
             # why three-type output does not move.
-            bed_by_family = {}
+            #
+            # xtea-scan reads each .out itself (--*-rmsk with the extend), inserting the same
+            # intervals scan_adapter.out_to_bed would write, so the conversion no longer runs
+            # serially here before the scan starts.
+            rmsk_by_family = {}
             for t, fam, extnd in mate_in_rep_bed_plan(opt._mate_in_rep_fams):
-                bed = str(sample_root / f"rep_{fam}.bed")
-                n_iv = scan_adapter.out_to_bed(
-                    resolve_annot(opt.rep_lib_dir, opt.genome, REP_TYPES[t]["annotation"]),
-                    bed, extnd)
-                bed_by_family[fam] = bed
-                log(f"mate-in-rep BED {fam}: {n_iv} intervals (extnd={extnd}) -> {bed}"
+                out_path = resolve_annot(opt.rep_lib_dir, opt.genome, REP_TYPES[t]["annotation"])
+                rmsk_by_family[fam] = (out_path, extnd)
+                log(f"mate-in-rep annotation {fam}: {out_path} (extnd={extnd}), read by xtea-scan"
                     f"{'' if t in types else ' [not in --types; the count is type-set-independent]'}")
             log(f"mate-in-rep union families: {sorted(opt._mate_in_rep_fams)}")
             log(f"=== xtea-scan single pass (clip+realign {list(cns_by_family)}"
@@ -2436,7 +2437,7 @@ def main():
                 ([clip_sites_out] if getattr(opt, "mosaic", False) else [])
             scan_fp = _fingerprint([
                 "scan_pass", cfg["input"], cfg["reference"], sorted(cns_by_family.items()),
-                sorted(bed_by_family.items()), opt.scan_disc_threshold,
+                sorted(rmsk_by_family.items()), opt.scan_disc_threshold,
                 getattr(opt, "mosaic", False), _binary_stamp(scan_bin)] +
                 ([] if realign_min_clip is None or realign_min_clip <= 1
                  else [("realign_min_clip", realign_min_clip)]))
@@ -2453,7 +2454,7 @@ def main():
                         threads=opt.cores, bwa=opt.bwa, logfh=logfh,
                         disc_pos_out=disc_pos_out,
                         disc_threshold=opt.scan_disc_threshold,
-                        bed_by_family=bed_by_family,
+                        rmsk_by_family=rmsk_by_family,
                         clip_sites_out=(clip_sites_out if getattr(opt, "mosaic", False) else None),
                         mosaic_polya=getattr(opt, "mosaic", False),
                         realign_min_clip=realign_min_clip)
@@ -2719,9 +2720,16 @@ def main():
                                   or getattr(opt, "td_gather_driver", False)
                                   or (getattr(opt, "family_assign_early", False)
                                       and len(type_ctx) > 1))
+                td_n = sum(1 for c in type_ctx if REP_TYPES[c[0]].get("flank"))
+                # The flanked types' transduction steps run at the same time in that chain,
+                # so they share one native read gather (td_rendezvous) over a fresh directory.
+                if opt.td_gather_scan and opt.parallel_downstream and b_one_wave and td_n > 1:
+                    import td_rendezvous
+                    rdv_dir = tempfile.mkdtemp(prefix="td_rendezvous.", dir=str(sample_root))
+                    os.environ[td_rendezvous.RENDEZVOUS_ENV] = json.dumps(
+                        {"dir": rdv_dir, "n": td_n})
                 if opt.parallel_downstream and len(type_ctx) > 1 and b_one_wave and \
                         prestart_enabled(opt):
-                    td_n = sum(1 for c in type_ctx if REP_TYPES[c[0]].get("flank"))
                     td_env = dict(os.environ, XTEA_CNS_PRECOMPUTED_ALIGN="1")
                     for (t, spec, paths, dirs, type_dir) in type_ctx:
                         if not REP_TYPES[t].get("flank"):

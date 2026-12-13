@@ -23,6 +23,7 @@ import family_params
 import site_universe
 import td_decoy_library
 import transduction_evidence
+import td_rendezvous
 from cmd_runner import *
 from x_intermediate_sites import *
 from x_post_filter import *
@@ -319,8 +320,16 @@ class XTransduction():
             # One phase label, not two: this single pass covers what clip_gather and disc_gather
             # covered together (86%/73% of the step), so keeping their names would misattribute it.
             with td_phase("native_gather", i_rep_type):
-                x_filter.native_td_gather(sf_raw_slct, extnd, sf_clip_fq, sf_disc_fa,
-                                          s_td_gather_bin)
+                # When the driver runs the flanked families' steps concurrently, one
+                # xtea_scan decode serves all of them (td_rendezvous); same output files.
+                rdv = td_rendezvous.spec_from_env()
+                if rdv is not None:
+                    td_rendezvous.gather(rdv, x_filter, sf_raw_slct, extnd, sf_clip_fq,
+                                         sf_disc_fa, s_td_gather_bin, i_rep_type,
+                                         global_values.NEARBY_CLIP)
+                else:
+                    x_filter.native_td_gather(sf_raw_slct, extnd, sf_clip_fq, sf_disc_fa,
+                                              s_td_gather_bin)
         else:
             with td_phase("clip_gather", i_rep_type):
                 x_filter.collect_clipped_reads(sf_raw_slct, extnd, sf_clip_fq)

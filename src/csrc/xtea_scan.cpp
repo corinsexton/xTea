@@ -81,6 +81,10 @@ struct Options {
     // per-family repeat-annotation BEDs (extended, from .out) for
     // mate_in_rep_clip_cnt; indexed L1=0, Alu=1, SVA=2 (matches fams order).
     std::string l1_bed, alu_bed, sva_bed;
+    // or the RepeatMasker .out itself, with each family's boundary extend (--*-rmsk), read
+    // into the same index as the BED that scan_adapter.out_to_bed would have written.
+    std::string l1_rmsk, alu_rmsk, sva_rmsk;
+    long rmsk_extnd[3] = {0, 0, 0};
     std::string disc_pos_in, mate_fastq, realign_fastq_in;  // Part 2: mate-gather + realign-any-fastq
     std::string clip_realign_sam;  // move B.1: write per-family clip-realign SAM to <prefix><FAM>.sam
     // move B.1 cns-emit: reproduce cns_filter's temp_clip.sam/temp_disc.sam from the scan pass.
@@ -180,6 +184,76 @@ std::optional<Region> parse_region(std::string_view s) {
 // timing, so the same reads could give different counts run to run, and CRAM, which decodes at
 // a different pace, diverged from BAM. Any query on a chromosome with >1 region triggers its
 // build; the coordinates do not matter. Returns false only if htslib fails to allocate.
+// Python str.split()'s ASCII whitespace: \t \n \v \f \r, space, and \x1c-\x1f.
+inline bool py_split_space(unsigned char c) {
+    return c == ' ' || (c >= '\t' && c <= '\r') || (c >= 0x1c && c <= 0x1f);
+}
+
+// Python int() on one decimal token: an optional sign, then digits with single '_' only
+// between digits. False where int() would raise ValueError.
+bool py_int_token(const char* b, const char* e, long long& v) {
+    bool neg = false;
+    if (b < e && (*b == '+' || *b == '-')) { neg = (*b == '-'); ++b; }
+    if (b == e || *b < '0' || *b > '9') return false;
+    long long x = 0;
+    bool after_us = false;
+    for (; b < e; ++b) {
+        if (*b == '_') { if (after_us) return false; after_us = true; continue; }
+        if (*b < '0' || *b > '9') return false;
+        after_us = false;
+        if (x < (1LL << 60)) x = x * 10 + (*b - '0');  // saturate: far past any coordinate
+    }
+    if (after_us) return false;
+    v = neg ? -x : x;
+    return true;
+}
+
+// Load a RepeatMasker .out straight into a regidx, inserting exactly the intervals that
+// scan_adapter.out_to_bed writes as BED and regidx_parse_bed then reads back: a line with
+// at least 7 whitespace-separated fields whose 6th and 7th parse as integers gives
+// chrom = field 5, beg = max(0, start - extnd), end = end + extnd - 1 (0-based inclusive).
+// Header lines fail the integer parse and are skipped, as there; a chrom starting with '#'
+// is skipped because the BED reader takes such a line as a comment. Only overlap is ever
+// asked of the index, so insertion order (the BED was sorted) does not matter.
+regidx_t* regidx_from_rmsk_out(const std::string& path, long extnd) {
+    FILE* fp = std::fopen(path.c_str(), "r");
+    if (!fp) return nullptr;
+    regidx_t* idx = regidx_init(nullptr, regidx_parse_bed, nullptr, 0, nullptr);
+    if (!idx) { std::fclose(fp); return nullptr; }
+    char* line = nullptr;
+    size_t cap = 0;
+    ssize_t n;
+    bool ok = true;
+    while ((n = getline(&line, &cap, fp)) != -1) {
+        const char* tb[7];
+        const char* te[7];
+        int nt = 0;
+        const char* p = line;
+        const char* end = line + n;
+        while (nt < 7) {
+            while (p < end && py_split_space((unsigned char)*p)) ++p;
+            if (p >= end) break;
+            tb[nt] = p;
+            while (p < end && !py_split_space((unsigned char)*p)) ++p;
+            te[nt] = p;
+            ++nt;
+        }
+        if (nt < 7) continue;
+        long long start, stop;
+        if (!py_int_token(tb[5], te[5], start) || !py_int_token(tb[6], te[6], stop)) continue;
+        if (*tb[4] == '#') continue;
+        long long b = start - extnd;
+        if (b < 0) b = 0;
+        if (regidx_push(idx, (char*)tb[4], (char*)te[4] - 1, (hts_pos_t)b,
+                        (hts_pos_t)(stop + extnd - 1), nullptr) < 0) { ok = false; break; }
+    }
+    std::free(line);
+    if (std::ferror(fp)) ok = false;
+    std::fclose(fp);
+    if (!ok) { regidx_destroy(idx); return nullptr; }
+    return idx;
+}
+
 bool regidx_prebuild(regidx_t* idx) {
     int n = 0;
     char** names = regidx_seq_names(idx, &n);   // owned by idx; not freed here
@@ -537,6 +611,8 @@ void usage(FILE* f) {
       "  realign: [--realign-out F --l1-cns FA --alu-cns FA --sva-cns FA [--bwa PATH] [--bwa-threads N]]\n"
       "  mate-in-rep: [--l1-bed F --alu-bed F --sva-bed F]  (mate_in_rep_clip_cnt: # clipped reads whose\n"
       "           mate lands in ANY given family's repeat annotation; 6th realign-out column)\n"
+      "           [--l1-rmsk F --alu-rmsk F --sva-rmsk F [--l1-rmsk-extnd N ...]]  the same from a\n"
+      "           RepeatMasker .out, each interval widened by N (default 0) on both sides\n"
       "  td-gather: --td-sites SITES [--td-extnd N] [--td-clip-fastq F] [--td-disc-fa F]\n"
       "           [--td-disc-pos F] [--td-near-clip N]  (transduction read gather; SITES order is\n"
       "           significant; --td-near-clip writes clips > N bp from their site as all-N)\n"
@@ -658,6 +734,10 @@ int main(int argc, char** argv) {
         {"td-near-clip",required_argument,0,56},
         {"mosaic-polya",no_argument,0,60},{"clip-polya-filter",no_argument,0,61},
         {"realign-min-clip",required_argument,0,62},
+        // 70+: 63 is '?', which getopt_long returns for an unknown option
+        {"l1-rmsk",required_argument,0,70},{"alu-rmsk",required_argument,0,71},{"sva-rmsk",required_argument,0,72},
+        {"l1-rmsk-extnd",required_argument,0,73},{"alu-rmsk-extnd",required_argument,0,74},
+        {"sva-rmsk-extnd",required_argument,0,75},
         {"help",no_argument,0,'h'},{0,0,0,0}
     };
     int c;
@@ -692,6 +772,9 @@ int main(int argc, char** argv) {
             case 56: o.td_near_clip = atol(optarg); break;
             case 60: o.mosaic_polya = true; break; case 61: o.clip_polya_filter = true; break;
             case 62: o.realign_min_clip = atoi(optarg); break;
+            case 70: o.l1_rmsk = optarg; break; case 71: o.alu_rmsk = optarg; break;
+            case 72: o.sva_rmsk = optarg; break;
+            case 73: case 74: case 75: o.rmsk_extnd[c - 73] = atol(optarg); break;
             case 'h': usage(stdout); return 0; default: usage(stderr); return 2;
         }
     }
@@ -748,6 +831,8 @@ int main(int argc, char** argv) {
             E.out_clip_fastq = opt_field(f3);
             E.out_disc_fa = opt_field(f4);
             E.out_disc_pos = opt_field(f5);
+            // --td-near-clip applies to every entry, as it does to a --td-sites gather.
+            E.near_clip = o.td_near_clip;
             if (E.out_clip_fastq.empty() && E.out_disc_fa.empty() && E.out_disc_pos.empty()) {
                 std::fprintf(stderr, "error: td manifest %s line %d (%s): every output is '-'\n",
                              o.td_manifest.c_str(), lineno, E.tag.c_str());
@@ -889,11 +974,26 @@ int main(int argc, char** argv) {
     // read-only across tile threads) for mate_in_rep_clip_cnt.
     regidx_t* rep_idx[3] = {nullptr, nullptr, nullptr};
     const std::string* bed_paths[3] = {&o.l1_bed, &o.alu_bed, &o.sva_bed};
+    const std::string* rmsk_paths[3] = {&o.l1_rmsk, &o.alu_rmsk, &o.sva_rmsk};
     for (int f = 0; f < 3; ++f) {
-        if (bed_paths[f]->empty()) continue;
-        rep_idx[f] = regidx_init(bed_paths[f]->c_str(), regidx_parse_bed, nullptr, 0, nullptr);
-        if (!rep_idx[f]) { std::fprintf(stderr, "error: failed to load repeat BED %s\n", bed_paths[f]->c_str()); return 2; }
-        if (!regidx_prebuild(rep_idx[f])) { std::fprintf(stderr, "error: failed to index repeat BED %s\n", bed_paths[f]->c_str()); return 2; }
+        if (!bed_paths[f]->empty() && !rmsk_paths[f]->empty()) {
+            std::fprintf(stderr, "error: give a family's repeat annotation as --*-bed or --*-rmsk, not both\n");
+            return 2;
+        }
+        if (!rmsk_paths[f]->empty()) {
+            rep_idx[f] = regidx_from_rmsk_out(*rmsk_paths[f], o.rmsk_extnd[f]);
+            if (!rep_idx[f]) { std::fprintf(stderr, "error: failed to load RepeatMasker .out %s\n", rmsk_paths[f]->c_str()); return 2; }
+        } else if (!bed_paths[f]->empty()) {
+            rep_idx[f] = regidx_init(bed_paths[f]->c_str(), regidx_parse_bed, nullptr, 0, nullptr);
+            if (!rep_idx[f]) { std::fprintf(stderr, "error: failed to load repeat BED %s\n", bed_paths[f]->c_str()); return 2; }
+        } else {
+            continue;
+        }
+        if (!regidx_prebuild(rep_idx[f])) {
+            const std::string& src = rmsk_paths[f]->empty() ? *bed_paths[f] : *rmsk_paths[f];
+            std::fprintf(stderr, "error: failed to index repeat annotation %s\n", src.c_str());
+            return 2;
+        }
     }
 
     const int nthreads = std::min<int>(o.threads, (int)std::max<size_t>(1, tiles.size()));
