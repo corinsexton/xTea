@@ -289,6 +289,27 @@ inline std::vector<FetchRegion> build_fetch_plan(const TdSites& sites, long extn
     return fetch;
 }
 
+// Cut every region longer than kTdMaxRegionSpan into consecutive sub-regions of at most that
+// span.  The first sub-region keeps the region's own_from; each later one gets own_from = its own
+// beg, so the ownership rule (a read belongs to a region iff its START is >= own_from) still hands
+// every read to exactly one sub-region, and walking the sub-regions in order yields the reads in
+// the order the whole region would: ascending start, ties in file order.  A single long region
+// (a pericentromeric mate pile-up spans megabases on chr1) is otherwise one indivisible piece of
+// work that one thread reads alone while the others wait.
+constexpr long kTdMaxRegionSpan = 250000;
+inline std::vector<FetchRegion> split_long_regions(std::vector<FetchRegion> in) {
+    std::vector<FetchRegion> out;
+    out.reserve(in.size());
+    for (auto& R : in) {
+        if (R.end - R.beg <= kTdMaxRegionSpan) { out.push_back(std::move(R)); continue; }
+        for (long b = R.beg; b < R.end; b += kTdMaxRegionSpan) {
+            const long e = std::min(R.end, b + kTdMaxRegionSpan);
+            out.push_back({R.chrom, R.tid, b, e, b == R.beg ? R.own_from : b});
+        }
+    }
+    return out;
+}
+
 // One open BAM (file, header, index, record buffer) per worker thread, reused for every chunk of
 // regions the thread claims, so the index is loaded once per thread rather than once per chunk.
 struct TdBamReader {
@@ -322,8 +343,13 @@ struct TdBamReader {
 // chunk when it finishes one.  Windows differ widely in depth and read count, so equal static
 // blocks left threads idle at the end of a pass; claiming small chunks evens the load.  Each
 // chunk keeps its own output, and outputs are merged in chunk order, which is plan order, so the
-// result does not depend on which thread ran which chunk.
-constexpr size_t kTdChunksPerThread = 16;
+// result does not depend on which thread ran which chunk.  Chunks are small (a few regions each,
+// often one) because the work is concentrated: a handful of deep neighbouring windows, or a
+// long split region's consecutive pieces, would otherwise share one chunk and one thread, and
+// a plan's regions on contigs with no reads (mates elsewhere in the genome) count toward a chunk
+// while costing nothing.  The per-chunk cost is one small map in collect and, in the mate pass,
+// a part file only when the chunk finds a record.
+constexpr size_t kTdChunksPerThread = 256;
 inline size_t td_chunk_count(size_t n_regions, int nthreads) {
     return std::max<size_t>(1, std::min(n_regions, (size_t)nthreads * kTdChunksPerThread));
 }
@@ -658,7 +684,7 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
         const bool b_with_chr = (sam_hdr_name2tid(hdr0, "chr1") >= 0);   // is_chrm_contain_chr
         const int nref = sam_hdr_nref(hdr0);
 
-        std::vector<FetchRegion> fetch = build_fetch_plan(uni, max_extnd, hdr0, b_with_chr);
+        std::vector<FetchRegion> fetch = split_long_regions(build_fetch_plan(uni, max_extnd, hdr0, b_with_chr));
         const auto t_collect0 = clk::now();
 
         // ---- collect, striped ----
@@ -768,6 +794,7 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                     prev_end = end;
                 }
             }
+            mreg = split_long_regions(std::move(mreg));
             const int nthreads = std::max(1, std::min<int>(threads, (int)std::max<size_t>(mreg.size(), 1)));
             const size_t nchunks = td_chunk_count(mreg.size(), nthreads);
             // Each chunk writes its own part file PER ENTRY and the parts are concatenated in
@@ -782,6 +809,9 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                     parts[ei][c] = entries[ei].out_disc_fa + ".part" + std::to_string(bi) + "_"
                                  + std::to_string(c);
             }
+            // written[ei][c] marks the part files this call created; only those are read back, so
+            // a stale file left under a part name by an earlier run is never concatenated.
+            std::vector<std::vector<char>> written(entries.size(), std::vector<char>(nchunks, 0));
             std::atomic<size_t> next_chunk{0};
             std::vector<std::future<bool>> futs;
             for (int ti = 0; ti < nthreads && !mreg.empty(); ++ti) {
@@ -797,13 +827,6 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                         for (FILE*& f : out) if (f) { std::fclose(f); f = nullptr; }
                     };
                     for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) {
-                        bool opened = true;
-                        for (size_t ei = 0; ei < entries.size(); ++ei) {
-                            if (parts[ei][c].empty()) continue;
-                            out[ei] = std::fopen(parts[ei][c].c_str(), "w");
-                            if (!out[ei]) opened = false;
-                        }
-                        if (!opened) { close_all(); return false; }
                         const size_t lo = mreg.size() * c / nchunks;
                         const size_t hi = mreg.size() * (c + 1) / nchunks;
                         for (size_t ri = lo; ri < hi; ++ri) {
@@ -825,7 +848,7 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                                 // the whole saving.
                                 bool decoded = false;
                                 for (size_t ei = 0; ei < entries.size(); ++ei) {
-                                    if (!out[ei]) continue;
+                                    if (parts[ei][c].empty()) continue;
                                     auto nit = needs[ei].find(key);
                                     if (nit == needs[ei].end()) continue;
                                     // The bin parse only admitted records whose mate_chrm was this
@@ -836,6 +859,14 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                                         mseq.clear();
                                         for (int i = 0; i < L; ++i) mseq += seq_nt16_str[bam_seqi(s, i)];
                                         decoded = true;
+                                    }
+                                    // A part file is created on the chunk's first record, so the
+                                    // many chunks that find nothing (mates on contigs this BAM has
+                                    // no reads for) cost no file at all.
+                                    if (!out[ei]) {
+                                        out[ei] = std::fopen(parts[ei][c].c_str(), "w");
+                                        if (!out[ei]) { hts_itr_destroy(it); close_all(); return false; }
+                                        written[ei][c] = 1;
                                     }
                                     for (const auto& S : nit->second.sites)
                                         std::fprintf(out[ei], ">%s~%d~%d~%d~%d~%d~%ld~%s~%ld~%zu\n%s\n",
@@ -867,8 +898,9 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                     sam_hdr_destroy(hdr0); sam_close(fp0); return false;
                 }
                 size_t n_fa_bytes = 0;
-                for (const auto& part : parts[ei]) {
-                    if (part.empty()) continue;
+                for (size_t c = 0; c < parts[ei].size(); ++c) {
+                    const std::string& part = parts[ei][c];
+                    if (part.empty() || !written[ei][c]) continue;
                     FILE* in = std::fopen(part.c_str(), "r");
                     if (!in) continue;
                     size_t got;
