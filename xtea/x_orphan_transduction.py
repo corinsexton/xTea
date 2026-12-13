@@ -70,6 +70,111 @@ def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
         i = j
 
 
+def _early_parse_worker_init():
+    """Pool initializer for the parse started before transduction's output exists.
+
+    Its workers yield the CPU to the transduction step that runs beside them (lowest
+    priority where os.nice exists), and they drop the inherited stdin, which in a held
+    step is the driver's pipe.
+    """
+    if hasattr(os, "nice"):
+        try:
+            os.nice(19)
+        except OSError:
+            pass
+    try:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(fd, 0)
+        os.close(fd)
+    except OSError:
+        pass
+
+
+class EarlySiblingParse(object):
+    """Per-site novel-sibling parse run before transduction's output is available.
+
+    The site list call_novel_sibling_TD_from_raw_list parses (`<raw_disc>.slct2`, then
+    the blacklist) is the raw-disc selection of site_universe.select_new_sites minus
+    the sites close to transduction's own calls. That proximity test is the only part
+    that needs transduction's output, so the selection without it is a superset of the
+    sites the step will parse, known as soon as the step starts. Each site's parse
+    result depends only on that site's reads, the annotation and the cutoffs, not on
+    the other sites in its list, so a result parsed here is the one the step would get.
+
+    start() parses the superset in a low-priority pool; table() waits for it and returns,
+    per BAM, a {(chrom, pos): record or None} map (None: parsed, not kept). A site
+    missing from the map (outside the superset, or its shard failed) is parsed by the
+    step as before.
+    """
+
+    def __init__(self, xorphan):
+        self.xorphan = xorphan
+        self.pool = None
+        self.l_jobs = []  # (sf_bam, chrm, l_pos, AsyncResult)
+
+    def start(self, sf_raw_disc, n_disc_cutoff, xannotation, i_rep_type, b_tumor,
+              sf_bam_list, extnd, n_clip_cutoff, sf_black_list, sf_rmsk):
+        import site_universe
+        x_blklist = XBlackList()
+        x_blklist.load_index_regions(sf_black_list)
+        m_chrm_positions = {}
+        m_seen = {}
+        for s_line in site_universe.select_new_sites(sf_raw_disc, {}, n_disc_cutoff, xannotation,
+                                                     i_rep_type, b_tumor, log=lambda s: None):
+            fields = s_line.split()
+            if len(fields) <= 1:
+                continue
+            chrm = fields[0]
+            pos = int(fields[1])
+            if (chrm, pos) in m_seen:
+                continue
+            m_seen[(chrm, pos)] = 1
+            if x_blklist.fall_in_region(chrm, pos) == True:
+                continue
+            m_chrm_positions.setdefault(chrm, []).append(pos)
+        n_sites_total = sum(len(v) for v in m_chrm_positions.values())
+        # Small shards keep one slow (deep) region from holding up the whole table.
+        n_target_shards = max(1, self.xorphan.n_jobs * 16)
+        i_shard = max(1, (n_sites_total + n_target_shards - 1) // n_target_shards)
+        l_bams = []
+        with open(sf_bam_list) as fin_bam_list:
+            for bam_line in fin_bam_list:
+                bam_fields = bam_line.split()
+                if len(bam_fields) > 0:
+                    l_bams.append(bam_fields[0])
+        self.pool = Pool(self.xorphan.n_jobs, initializer=_early_parse_worker_init)
+        for sf_bam in l_bams:
+            for chrm in m_chrm_positions:
+                l_pos = m_chrm_positions[chrm]
+                for i in range(0, len(l_pos), i_shard):
+                    l_slice = l_pos[i:i + i_shard]
+                    one_record = ((chrm, extnd, None, l_slice), sf_bam, self.xorphan.working_folder,
+                                  sf_rmsk, n_clip_cutoff / 2, n_disc_cutoff / 2)
+                    res = self.pool.apply_async(unwrap_parse_novel_td_sibling_from_bam,
+                                                ((self.xorphan, one_record),))
+                    self.l_jobs.append((sf_bam, chrm, l_slice, res))
+        self.pool.close()
+
+    def table(self):
+        m_tables = {}
+        if self.pool is None:
+            return m_tables
+        for sf_bam, chrm, l_slice, res in self.l_jobs:
+            try:
+                l_rcds = res.get()
+            except Exception:
+                continue
+            m_one = m_tables.setdefault(sf_bam, {})
+            for pos in l_slice:
+                m_one[(chrm, pos)] = None
+            for rcd in l_rcds:
+                m_one[(rcd[0], rcd[1])] = rcd
+        self.pool.join()
+        self.pool = None
+        self.l_jobs = []
+        return m_tables
+
+
 def unwrap_parse_td_sibling_from_bam(arg, **kwarg):
     return XOrphanTransduction.parse_td_sibling_by_site(*arg, **kwarg)
 
@@ -288,7 +393,10 @@ class XOrphanTransduction(XTransduction):
     ####Here sf_raw_sites is gotten from "raw_disc" results which is generated at the "disc" step.
     ####The results here already filtered by clip-reads cutoff and disc-reads cutoff
     def call_novel_sibling_TD_from_raw_list(self, sf_raw_sites, sf_bam_list, extnd,
-                                            n_clip_cutoff, n_disc_cutoff, sf_black_list, sf_rmsk, sf_sibling_TD):
+                                            n_clip_cutoff, n_disc_cutoff, sf_black_list, sf_rmsk, sf_sibling_TD,
+                                            m_early_tables=None):
+        # m_early_tables: EarlySiblingParse.table(), per BAM {(chrom, pos): record or None}
+        # for sites already parsed with these same arguments; only the rest are parsed here.
         # load in the blacklist regions
         x_blklist = XBlackList()
         x_blklist.load_index_regions(sf_black_list)
@@ -353,11 +461,45 @@ class XOrphanTransduction(XTransduction):
                                     n_tmp_polyA_cutoff, n_half_disc_cutoff)
                         l_chrm_records.append(one_record)
 
-                pool = Pool(self.n_jobs)
-                rslts = pool.map(unwrap_parse_novel_td_sibling_from_bam,
-                                 list(zip([self] * len(l_chrm_records), l_chrm_records)), 1)
-                pool.close()
-                pool.join()
+                m_early = None
+                if m_early_tables is not None:
+                    m_early = m_early_tables.get(sf_bam)
+                if m_early is not None:
+                    # Parse only the sites the early table lacks, then lay every site's
+                    # record out in the order the full parse returns them: chromosomes in
+                    # insertion order, positions in file order.
+                    l_todo = []
+                    for one_record in l_chrm_records:
+                        l_left = [pos for pos in one_record[0][3] if (one_record[0][0], pos) not in m_early]
+                        if len(l_left) > 0:
+                            l_todo.append(((one_record[0][0], one_record[0][1], one_record[0][2], l_left),)
+                                          + one_record[1:])
+                    if len(l_todo) > 0:
+                        pool = Pool(self.n_jobs)
+                        rslts_todo = pool.map(unwrap_parse_novel_td_sibling_from_bam,
+                                              list(zip([self] * len(l_todo), l_todo)), 1)
+                        pool.close()
+                        pool.join()
+                        m_early = dict(m_early)
+                        for one_record, chrm_rcds in zip(l_todo, rslts_todo):
+                            for pos in one_record[0][3]:
+                                m_early[(one_record[0][0], pos)] = None
+                            for rcd in chrm_rcds:
+                                m_early[(rcd[0], rcd[1])] = rcd
+                    rslts = []
+                    for chrm in m_chrm_positions:
+                        l_one = []
+                        for pos in m_chrm_positions[chrm]:
+                            rcd = m_early[(chrm, pos)]
+                            if rcd is not None:
+                                l_one.append(rcd)
+                        rslts.append(l_one)
+                else:
+                    pool = Pool(self.n_jobs)
+                    rslts = pool.map(unwrap_parse_novel_td_sibling_from_bam,
+                                     list(zip([self] * len(l_chrm_records), l_chrm_records)), 1)
+                    pool.close()
+                    pool.join()
 
                 l_tmp_candidates=[]
                 for chrm_rcds in rslts:

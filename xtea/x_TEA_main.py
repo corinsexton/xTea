@@ -662,6 +662,13 @@ if __name__ == '__main__':
             i_min_copy_len = 225
             xorphan.set_boundary_extend(mean_is)
             xannotation = xorphan.prep_annotation_interval_tree(sf_rmsk, i_min_copy_len)
+            # The novel-sibling sites are a subset of a raw-disc selection that needs no
+            # transduction output: start parsing that selection while transduction runs.
+            early_parse = None
+            if os.path.isfile(sf_raw_disc) and os.path.isfile(sf_black_list):
+                early_parse = EarlySiblingParse(xorphan)
+                early_parse.start(sf_raw_disc, n_disc_cutoff, xannotation, i_rep_type, b_tumor,
+                                  sf_bam_list, i_concord_dist, n_clip_cutoff, sf_black_list, sf_rmsk)
             step_gate.wait_go()  # transduction's output is read from here on
             # 2. Call orphan "sibling" transdcution from non_existing list
             b_with_original = False
@@ -678,8 +685,10 @@ if __name__ == '__main__':
             sf_sibling_TD=sf_output
             if os.path.isfile(sf_black_list)==False:
                 print("Blacklist file {0} does not exist!".format(sf_black_list))
+            m_early_tables = early_parse.table() if early_parse is not None else None
             xorphan.call_novel_sibling_TD_from_raw_list(sf_tmp_slct2, sf_bam_list, i_concord_dist, n_clip_cutoff,
-                                                        n_disc_cutoff, sf_black_list, sf_rmsk, sf_sibling_TD)
+                                                        n_disc_cutoff, sf_black_list, sf_rmsk, sf_sibling_TD,
+                                                        m_early_tables=m_early_tables)
 
             ####append the newly called events to existing list
             xorphan.append_to_existing_list(sf_sibling_TD, sf_pre_step_out, m_failed_ori_td)
