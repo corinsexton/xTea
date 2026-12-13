@@ -393,11 +393,11 @@ class X_BasicInfo():
 
         sf_bam=record[1]
 
-        bam_info = BamInfo(sf_bam, self.sf_reference)
-        b_with_chr = bam_info.is_chrm_contain_chr()
+        # Per-process handle and header-derived metadata (see x_alignments.get_cached_bam): opening
+        # the BAM and parsing its header for every site cost more than the fetch itself.
+        b_with_chr, m_chrm_id_name = get_cached_bam_meta(sf_bam, self.sf_reference)
         chrm_in_bam = self._process_chrm_name(b_with_chr, chrm)
-        samfile = pysam.AlignmentFile(sf_bam, "rb", reference_filename=self.sf_reference)
-        m_chrm_id_name=self._get_chrm_id_name(samfile)
+        samfile = get_cached_bam(sf_bam, self.sf_reference)
         for algnmt in samfile.fetch(chrm_in_bam, start_pos, end_pos):  ##fetch reads mapped to "chrm:start_pos-end_pos"
             ##here need to skip the secondary and supplementary alignments
             if algnmt.is_secondary or algnmt.is_supplementary:
@@ -448,8 +448,7 @@ class X_BasicInfo():
                     m_read_lenth[i_rlen]=1
                 else:
                     m_read_lenth[i_rlen]+=1
-
-        samfile.close()
+        # samfile is the shared per-process handle: deliberately not closed.
 
         #calc the coverage
         flcov=self.__calc_coverage(mlcov, focal_win)

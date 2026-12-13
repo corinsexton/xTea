@@ -966,7 +966,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Stage 2: realign the streamed clip FASTQ vs the family consensi (concurrent bwa) ----
+    // ---- Stage 2: realign the streamed clip FASTQ vs the family consensi (one bwa per family) ----
     if (!o.realign_out.empty()) {
         std::vector<std::pair<std::string, std::string>> fams;
         if (!o.l1_cns.empty()) fams.emplace_back("LINE1", o.l1_cns);

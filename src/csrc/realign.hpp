@@ -112,23 +112,8 @@ inline const char* kBwaClipPen  = "70";       // -c
 // while leaving chunk headroom for longer reads than this workload's 13-70 bp clip fragments.
 inline const char* kBwaBatch    = "1000000";  // -K (deterministic across threads)
 
-// Split a total CPU-core budget across `n` bwa processes that run CONCURRENTLY, so the
-// sum of their `-t` never exceeds the allocation (no oversubscription). Job `i` (0-based)
-// gets floor(total/n); the first (total % n) jobs get one extra core, so every core is
-// used even when total isn't divisible by n (e.g. total=8,n=3 -> 3,3,2). Every job gets
-// at least 1 thread, so total < n (e.g. a single core, total=1) degrades gracefully to
-// 1 thread each rather than 0 -- minimally oversubscribed only when unavoidable.
-inline int bwa_threads_for(int total, int n, int i) {
-    if (n < 1) n = 1;
-    if (total < 1) total = 1;
-    if (n == 1) return total;
-    int t = total / n + (i < (total % n) ? 1 : 0);
-    return t < 1 ? 1 : t;
-}
-
-// Serializes the "create fds + mark close-on-exec + fork" sequence across the concurrent
-// per-family bwa spawns (realign_sites_file launches one realign_one_file per family via
-// std::async). WITHOUT this, family B's fork can snapshot family A's freshly-pipe()'d fds
+// Serializes the "create fds + mark close-on-exec + fork" sequence across concurrent bwa
+// spawns from different threads of this process. WITHOUT this, family B's fork can snapshot family A's freshly-pipe()'d fds
 // during the window before they're FD_CLOEXEC-tagged, carrying A's stdout WRITE end into B's
 // bwa process across exec. A's reader (this parent) then never sees EOF on that pipe -> it
 // blocks reading -> never drains B's stdout -> B blocks writing -> permanent deadlock.
@@ -404,28 +389,27 @@ inline void realign_sites_file(const std::string& fastq_path,
                                const std::map<std::pair<std::string, long>, int>* matein = nullptr,
                                const std::string& sam_out_prefix = "",
                                bool want_polya = false) {
-    // These families realign CONCURRENTLY (one bwa each), so split the core budget
-    // across them -- otherwise every family gets `threads` and we oversubscribe the
-    // node by families.size()x. bwa here uses -K (kBwaBatch), so the alignment is
-    // identical regardless of the per-family thread count.
+    // The families realign ONE AFTER ANOTHER, each bwa on the whole core budget. Their work
+    // differs a lot (the SVA consensus costs several times the Alu library), so a static
+    // split of the budget across concurrent bwa processes left the fast families' cores idle
+    // while the slowest ran on a third of them. bwa here uses -K (kBwaBatch), so the
+    // alignment is identical regardless of the thread count.
     const int nf = (int)families.size();
-    // Per-family stats live here (not in the lambda) so they outlive the async call and can be
-    // logged after the join; bwa's own stderr goes next to out_path, one log per family.
+    // Per-family stats are logged after each family; bwa's own stderr goes next to out_path,
+    // one log per family.
     std::vector<RealignStats> stats(nf);
-    std::vector<std::future<std::unordered_map<std::string, uint8_t>>> futs;
+    std::vector<std::unordered_map<std::string, uint8_t>> mapped_by_family(nf);
     for (int fi = 0; fi < nf; ++fi) {
         stats[fi].family = families[fi].first;
-        futs.push_back(std::async(std::launch::async, realign_one_file, bwa_bin, families[fi].second,
-                                  fastq_path, bwa_threads_for(threads, nf, fi),
-                                  sam_out_prefix.empty() ? std::string()
-                                                         : sam_out_prefix + families[fi].first + ".sam",
-                                  out_path + "." + families[fi].first + ".bwa.log",
-                                  &stats[fi], want_polya));
+        mapped_by_family[fi] = realign_one_file(
+            bwa_bin, families[fi].second, fastq_path, threads < 1 ? 1 : threads,
+            sam_out_prefix.empty() ? std::string() : sam_out_prefix + families[fi].first + ".sam",
+            out_path + "." + families[fi].first + ".bwa.log", &stats[fi], want_polya);
     }
     // family -> site -> counts
     std::vector<std::map<std::pair<std::string, long>, FamilyCounts>> per_family(families.size());
     for (size_t fi = 0; fi < families.size(); ++fi) {
-        auto mapped = futs[fi].get();
+        const auto& mapped = mapped_by_family[fi];
         log_realign_stats(stats[fi]);
         for (const auto& kv : mapped) {
             std::string chrom; long pos; char side;

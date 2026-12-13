@@ -75,12 +75,12 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
     cns_by_family: {"LINE1": path, "ALU": path, "SVA": path} (any subset).
     Writes `out_tsv` with rows: chrom \t pos \t family \t nL \t nR.
 
-    bwa_threads is the TOTAL bwa-realign core budget that xtea-scan divides across
-    the concurrent per-family bwa processes (e.g. 24 -> 8/8/8 for L1/Alu/SVA). It
-    defaults to `threads` because the realign runs AFTER the tiling scan finishes,
-    so it can use the whole allocation. Leaving it unset makes xtea-scan fall back
-    to its small internal default (4 -> 2/1/1), which starves the realign -- the
-    bug that made the WGS realign run on ~4 cores instead of the allocated 24.
+    bwa_threads is the bwa-realign core budget: xtea-scan realigns the families one
+    after another, each bwa on all of it. It defaults to `threads` because the realign
+    runs AFTER the tiling scan finishes, so it can use the whole allocation. Leaving it
+    unset makes xtea-scan fall back to its small internal default (4), which starves
+    the realign -- the bug that made the WGS realign run on ~4 cores instead of the
+    allocated 24.
 
     If disc_pos_out is given, the SAME pass also streams the discordant-read
     records (chrom read_pos is_rev mate_chrom mate_pos qname is_mate_rev) used by
