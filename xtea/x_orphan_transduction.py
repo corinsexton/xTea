@@ -492,6 +492,7 @@ class XOrphanTransduction(XTransduction):
         b_with_chr = bam_info.is_chrm_contain_chr()
         chrm_in_bam = self._process_chrm_name(b_with_chr, chrm)
         xchrm = XChromosome()
+        m_mate_decoy = {}  # mate chromosome name -> xchrm.is_decoy_contig_chrms(name)
 
         i_min_copy_len = 225
         xannotation = self.prep_annotation_interval_tree(sf_rmsk, i_min_copy_len)
@@ -540,8 +541,8 @@ class XOrphanTransduction(XTransduction):
             for algnmt in l_site_reads:  ##reads mapped to "chrm:start_pos-end_pos"
                 if algnmt.is_unmapped == True:  #unmapped
                     continue
-                l_cigar = algnmt.cigar
-                if len(l_cigar) < 1:  # wrong alignment
+                l_cigar = algnmt.cigartuples
+                if not l_cigar:  # wrong alignment
                     continue
 ####
                 map_pos = algnmt.reference_start
@@ -566,14 +567,11 @@ class XOrphanTransduction(XTransduction):
                 if algnmt.is_reverse == True:
                     b_rc=True
 ####
-                query_seq = algnmt.query_sequence
-                ##this is different from the one saved in the fastq/sam, no offset 33 to subtract
-                # anchor_map_pos=algnmt.reference_start##original mapping position ####
-
+                # query_sequence is decoded only for a clip near the site, the one use of it
                 if l_cigar[0][0] == 4:  # left clipped, here ignore the hard clip
                     if abs(map_pos-insertion_pos)<global_values.NEARBY_CLIP:
                         n_lclip+=1
-                        clipped_seq = query_seq[:l_cigar[0][1]]
+                        clipped_seq = algnmt.query_sequence[:l_cigar[0][1]]
                         s_polyA_chk=clipped_seq
                         if len(clipped_seq)>global_values.CK_POLYA_SEQ_MAX:
                             s_polyA_chk=clipped_seq[-1*global_values.CK_POLYA_SEQ_MAX:]
@@ -594,7 +592,7 @@ class XOrphanTransduction(XTransduction):
                             clip_pos += lenth
                     if abs(clip_pos-insertion_pos)<global_values.NEARBY_CLIP:#by default 50bp
                         n_rclip+=1
-                        clipped_seq = query_seq[-1*l_cigar[-1][1]:]
+                        clipped_seq = algnmt.query_sequence[-1*l_cigar[-1][1]:]
                         s_polyA_chk = clipped_seq
                         if len(clipped_seq) > global_values.CK_POLYA_SEQ_MAX:
                             s_polyA_chk = clipped_seq[:global_values.CK_POLYA_SEQ_MAX]
@@ -610,7 +608,11 @@ class XOrphanTransduction(XTransduction):
                         and (algnmt.next_reference_id >= 0):
                     mate_chrm = algnmt.next_reference_name
                     #skip the decoy sequence and contigs
-                    if xchrm.is_decoy_contig_chrms(mate_chrm)==True:
+                    b_mate_decoy = m_mate_decoy.get(mate_chrm)
+                    if b_mate_decoy is None:
+                        b_mate_decoy = xchrm.is_decoy_contig_chrms(mate_chrm)
+                        m_mate_decoy[mate_chrm] = b_mate_decoy
+                    if b_mate_decoy==True:
                         continue
 
                     mate_pos = algnmt.next_reference_start
