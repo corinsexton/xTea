@@ -74,6 +74,30 @@ make -C src/csrc
 PKG_CONFIG_PATH=/path/to/htslib/lib/pkgconfig make -C src/csrc
 ```
 
+Optional, faster BAM/CRAM decoding: an htslib built with
+[libdeflate](https://github.com/ebiggers/libdeflate) inflates BGZF blocks several times faster
+than zlib, which shortens the scan pass. The calls are the same either way. Build libdeflate and
+an htslib against it, then point the build at that htslib with `HTS_PREFIX`:
+
+```bash
+# libdeflate (CMake)
+cmake -S libdeflate-1.24 -B build-ld -DCMAKE_INSTALL_PREFIX=/opt/libdeflate
+cmake --build build-ld && cmake --install build-ld
+
+# htslib with libdeflate
+cd htslib-1.22
+./configure --prefix=/opt/htslib-deflate --with-libdeflate \
+    CPPFLAGS=-I/opt/libdeflate/include \
+    LDFLAGS="-L/opt/libdeflate/lib -Wl,-rpath,/opt/libdeflate/lib"
+make && make install
+cd -
+
+make -C src/csrc HTS_PREFIX=/opt/htslib-deflate
+```
+
+`HTS_PREFIX` is empty by default, which builds against the htslib pkg-config finds. Changing it
+rebuilds `xtea_scan`.
+
 If you installed the package outside the repo, export `XTEA2_SCAN_BIN=/path/to/xtea_scan` or put
 `xtea_scan` on `PATH`.
 
