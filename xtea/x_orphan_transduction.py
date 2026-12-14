@@ -1064,7 +1064,7 @@ class XOrphanTransduction(XTransduction):
     ####
     def _is_sibling_within_candidates(self, m_one_side, src_chrm, src_pos, i_max_dist):
         for ins_chrm in m_one_side:
-            if ins_chrm is not src_chrm:
+            if ins_chrm != src_chrm:
                 continue
             for ins_pos in m_one_side[ins_chrm]:
                 f_cov_diff=m_one_side[ins_chrm][ins_pos]
