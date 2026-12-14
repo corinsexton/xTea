@@ -88,7 +88,11 @@ def random_positions(sam, n, seed=1):
     return sorted(out)
 
 
-def _init(rlth, dft_is):
+def _init(rlth, dft_is, g=None):
+    # A worker started with "spawn" (the macOS default) does not inherit the parent's _G, so
+    # the parent passes it here.
+    if g:
+        _G.update(g)
     import global_values
     global_values.set_read_length(rlth)
     global_values.set_insert_size(dft_is)
@@ -128,7 +132,7 @@ def control_counts(bam, ref, lib, n=N_CONTROL, cores=1, seed=1, tmp_dir=None):
     _init(rlth, dft_is)
     try:
         if cores > 1:
-            with Pool(cores, initializer=_init, initargs=(rlth, dft_is)) as pool:
+            with Pool(cores, initializer=_init, initargs=(rlth, dft_is, dict(_G))) as pool:
                 rows = pool.map(_count_one, pos, chunksize=8)
         else:
             rows = [_count_one(p) for p in pos]

@@ -15,6 +15,9 @@ view them with `git show master:<path>`.
 
 Newest first.
 
+- **2026-12-14** (branch `b20-b22-latent-bugs`): B20-B22 fixed, three latent bugs found by the
+  auto-optimize unit-test pass. None changes a Linux run's calls: B20 is in an uncalled method,
+  B21 changes only a side file, B22 affects only the spawn start method (macOS).
 - **2026-12-11** (branch `b19-td-somatic-right-clip`): B19 fixed, the somatic control
   check now reads a right clip from the last CIGAR op (`b66a9be`).
 - **2026-11-25: v2.0.2** released (tag `v2.0.2`): the SMaHT P25 (Zofia) fixes below since
@@ -441,6 +444,47 @@ have. This is the only entry in this log that is not entirely a master bug.
   are unchanged. Not yet measured on somatic data.
 - **Fix:** slice by `l_cigar[-1][1]` (`b66a9be`).
 - **Test:** `tests/test_td_somatic_right_clip.py` (both cases fail on the old code).
+
+### B20. Region clip collection crashes on a placed unmapped read
+
+- **Found by:** the auto-optimize unit-test pass (2026-12-14).
+- **Mechanism:** `LContigClipReadInfo.collect_clipped_parts_lr_by_region` (`xtea/clip_read.py`)
+  read `l_cigar[0][0]` for every fetched read. A placed unmapped read (flag 0x4 at its mate's
+  position, no CIGAR) raised `IndexError` and left a truncated `<chrm>_<pos>.lr_clipped.fa`.
+  The sibling `collect_clipped_parts_lr_by_chrm` already skipped such reads.
+- **Effect:** none today. Nothing in `xtea/` calls the method; the live path goes through
+  `collect_clipped_parts_lr_by_chrm`. Also present on `master`.
+- **Fix:** skip unmapped reads and reads with no CIGAR (`a509bdd`).
+- **Test:** `tests/test_clip_read_by_region_unmapped.py` (fails on the old code).
+
+### B21. Sibling transduction check compares chromosome names by identity
+
+- **Found by:** the auto-optimize unit-test pass (2026-12-14).
+- **Mechanism:** `XOrphanTransduction._is_sibling_within_candidates` skipped a candidate when
+  `ins_chrm is not src_chrm`. In the live caller, `call_sibling_TD_from_existing_list`,
+  `src_chrm` is unpickled from a Pool worker and `ins_chrm` is parsed from a file, so names such
+  as `chr1` were never the same object (CPython shares one-character strings, so `1`-`9`, `X`, `Y`
+  could match). The nearby one-sided candidate was never found.
+- **Effect:** only the side file `<out>.sibling_transduction_from_existing_list` changes; it
+  now names the matched candidate. No later step reads it, and the candidate list is updated
+  before this loop. Calls are unchanged. Also present on `master`.
+- **Fix:** `ins_chrm != src_chrm` (`5e19dbe`).
+- **Test:** `tests/test_td_sibling_chrm.py` (fails on the old code).
+
+### B22. Per-sample VAF background fails under the spawn start method
+
+- **Found by:** the auto-optimize unit-test pass (2026-12-14).
+- **Mechanism:** `x_vaf_background.control_counts` filled the module global `_G` (bam, ref,
+  insert size, tmp dir) in the parent and started its Pool with `initargs=(rlth, dft_is)` only.
+  A worker started with `spawn` (the macOS default) gets a fresh `_G`, so `_count_one` raised
+  `KeyError: 'bam'`, and `x_TEA_main` fell back, with a warning, to the fixed
+  `MOSAIC_BACKGROUND`.
+- **Effect:** with more than one core on macOS, mosaic VAFs used the fixed background rather than
+  the sample's own. Linux uses `fork`, which inherits `_G`, so Linux runs are unchanged. xTea2
+  only (`x_vaf_background` is not on `master`).
+- **Fix:** `_init` takes a copy of `_G` through `initargs` and fills the worker's (`3348e76`).
+- **Test:** `tests/test_vaf_background_spawn.py` (spawn result equals serial; fails on the old
+  code).
 
 ## Open issues
 
