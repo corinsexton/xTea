@@ -70,16 +70,23 @@ def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
         i = j
 
 
-def _early_parse_worker_init():
+# Niceness of the early sibling parse workers. LINE1's sibling step sets the end of the
+# L1 chain, which outlasts its transduction step, so its workers run at a milder nice
+# than the other families' (theirs finish well before their transduction ends).
+EARLY_PARSE_NICE_L1 = 10
+EARLY_PARSE_NICE_OTHER = 19
+
+
+def _early_parse_worker_init(i_nice=EARLY_PARSE_NICE_OTHER):
     """Pool initializer for the parse started before transduction's output exists.
 
-    Its workers yield the CPU to the transduction step that runs beside them (lowest
-    priority where os.nice exists), and they drop the inherited stdin, which in a held
+    Its workers yield the CPU to the transduction step that runs beside them (a raised
+    nice value where os.nice exists), and they drop the inherited stdin, which in a held
     step is the driver's pipe.
     """
     if hasattr(os, "nice"):
         try:
-            os.nice(19)
+            os.nice(i_nice)
         except OSError:
             pass
     try:
@@ -142,7 +149,9 @@ class EarlySiblingParse(object):
                 bam_fields = bam_line.split()
                 if len(bam_fields) > 0:
                     l_bams.append(bam_fields[0])
-        self.pool = Pool(self.xorphan.n_jobs, initializer=_early_parse_worker_init)
+        i_nice = EARLY_PARSE_NICE_L1 if (i_rep_type & 1) != 0 else EARLY_PARSE_NICE_OTHER
+        self.pool = Pool(self.xorphan.n_jobs, initializer=_early_parse_worker_init,
+                         initargs=(i_nice,))
         for sf_bam in l_bams:
             for chrm in m_chrm_positions:
                 l_pos = m_chrm_positions[chrm]

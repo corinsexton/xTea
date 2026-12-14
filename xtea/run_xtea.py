@@ -2703,6 +2703,7 @@ def main():
         # candidate windows of all types are unioned and merged, so overlapping ones are read once
         # rather than once per type. ---
         early_steps = {}   # type -> PrestartedStep for its transduction step
+        early_sibling = {}  # type -> PrestartedStep for its sibling step (LINE1 only)
         if opt.cns_emit_scan and not opt.dry_run:
             manifest_path = str(sample_root / "cns_manifest.txt")
             with open(manifest_path, "w") as mf:
@@ -2765,15 +2766,23 @@ def main():
                         if not REP_TYPES[t].get("flank"):
                             continue
                         nc = max(1, opt.cores // td_n)
-                        argv = dict(build_type_steps(
+                        type_steps = dict(build_type_steps(
                             t, cfg, paths, dirs, opt, n_cores=max(1, opt.cores // len(type_ctx)),
-                            n_cores_transduction=nc, n_cores_sibling=nc))["transduction"]
-                        early_steps[t] = PrestartedStep(f"{t}:transduction", argv, td_env)
+                            n_cores_transduction=nc, n_cores_sibling=nc))
+                        early_steps[t] = PrestartedStep(f"{t}:transduction",
+                                                        type_steps["transduction"], td_env)
+                        # LINE1's sibling step ends the longest chain. Its setup and its
+                        # early per-site parse (EarlySiblingParse) need no transduction
+                        # output, so it starts here too, held until its turn, rather than
+                        # when its transduction step starts.
+                        if REP_TYPES[t]["rtype"] & 1:
+                            early_sibling[t] = PrestartedStep(f"{t}:sibling",
+                                                              type_steps["sibling"], td_env)
                 try:
                     with phase("cns_emit"):
                         subprocess.run(cns_cmd, check=True)
                 except BaseException:
-                    for h in early_steps.values():
+                    for h in list(early_steps.values()) + list(early_sibling.values()):
                         h.abort()
                     raise
                 mark_phase_done(sample_root, "cns_emit", emit_fp, emit_outputs)
@@ -2882,15 +2891,18 @@ def main():
                 nc_sib = dcores_td if REP_TYPES[t].get("flank") else None
                 tlog = sample_root / f"{opt.sample}_{t}.steps.log"
                 # Append on the second wave: a fresh "w" would truncate wave 1's log.
-                early = early_steps.pop(t, None)
+                early = {}
+                if t in early_steps:
+                    early["transduction"] = early_steps.pop(t)
+                if t in early_sibling:
+                    early["sibling"] = early_sibling.pop(t)
                 with open(tlog, mode) as tfh:
                     return run_type_downstream(ctx, cfg, opt, dcores, tfh,
                                                stop_after=stop_after,
                                                start_from=start_from,
                                                n_cores_transduction=nc_td,
                                                n_cores_sibling=nc_sib,
-                                               prestarted=({"transduction": early}
-                                                           if early else None))
+                                               prestarted=(early or None))
 
             def _timed_family_assign():
                 # "step", not phase, for the same reason as the gather: it runs on a worker
@@ -3059,9 +3071,10 @@ def main():
                             hc_pf_paths[t] = v
 
         # A transduction started early that no chain took (another downstream form ran).
-        for h in early_steps.values():
+        for h in list(early_steps.values()) + list(early_sibling.values()):
             h.abort()
         early_steps.clear()
+        early_sibling.clear()
 
         # --- Phase 3: shared tail, run ONCE (Phase C move A.2) ---
         if not opt.dry_run and hc_pf_paths:
