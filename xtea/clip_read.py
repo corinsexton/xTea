@@ -138,7 +138,11 @@ class LContigClipReadInfo():
         sf_out = working_folder + s_site + global_values.LCLIP_FA_SUFFIX
         with open(sf_out, "w") as fout_clip:
             for algnmt in bamfile.fetch(chrm, left_boundary, right_boundary):#
+                if algnmt.is_unmapped:  # unmapped mate placed at its partner's position
+                    continue
                 l_cigar = algnmt.cigar
+                if len(l_cigar) < 1:  # no CIGAR
+                    continue
                 map_pos = algnmt.reference_start  # the mapping position
                 query_seq = algnmt.query_sequence
                 query_name=algnmt.query_name
