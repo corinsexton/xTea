@@ -8,8 +8,17 @@
 
 ####update on 01/27/2019: replace the query module from binary tree (with bug) to interval tree
 
+import copy
+import re
+
 import global_values
 from interval_index import GenomeIntervalIndex
+
+# Every "gene_id=<value>" in a GFF3 line, the value cut where the attribute parser
+# below would cut it (at ";", "=" or whitespace). Over a skipped line this yields a
+# superset of the gene_id that line would have been parsed into.
+_GENE_ID_RE = re.compile(r'gene_id=([^;=\s]*)')
+_SKIPPED_BUF_LINES = 65536
 
 class GFF3():
     def __init__(self, sf_gff3):
@@ -52,12 +61,55 @@ class GFF3():
     #each record in format:
     #chr17 HAVANA gene 7661779 7687550 . - . ID=ENSG00000141510.16;gene_id=ENSG00000141510.16;
     # level=2;tag=overlapping_locus;havana_gene=OTTHUMG00000162125.10
-    def load_gene_annotation_with_extnd(self, iextnd):
+    #
+    #s_chrms: optional set of chromosome names (as _process_chrm_name2 gives them, e.g. from
+    #chrms_of_results). When given, only records on those chromosomes are parsed; the others
+    #are skipped by their first column. Queries on those chromosomes return the same hits as
+    #a full load, because the gene table is per chromosome and m_region_info is keyed by
+    #gene_id: if any gene_id of a parsed record also occurs on a skipped line, the regions
+    #would mix across chromosomes, so the whole file is loaded instead.
+    #Returns True when every record was parsed (no s_chrms, or the fallback above), False
+    #when only the records on s_chrms were. A load restricted to a set S answers queries on
+    #any subset of S as a full load does, by the same argument.
+    def load_gene_annotation_with_extnd(self, iextnd, s_chrms=None):
+        if s_chrms is None:
+            self._load_gene_annotation_with_extnd(iextnd, None)
+            return True
+        m_gene_annotation0 = copy.deepcopy(self.m_gene_annotation)
+        m_region_info0 = copy.deepcopy(self.m_region_info)
+        s_kept_ids, s_skipped_ids = self._load_gene_annotation_with_extnd(iextnd, s_chrms)
+        if s_kept_ids.isdisjoint(s_skipped_ids):
+            return False
+        self.m_gene_annotation = m_gene_annotation0
+        self.m_region_info = m_region_info0
+        self._load_gene_annotation_with_extnd(iextnd, None)
+        return True
+
+    #With s_chrms None, parses every record and returns None. Otherwise parses only the
+    #records on s_chrms and returns (gene_ids of the parsed records, a superset of the
+    #gene_ids of the skipped lines). "" stands in the second set whenever a line was skipped.
+    def _load_gene_annotation_with_extnd(self, iextnd, s_chrms):
+        s_kept_ids = set()
+        s_skipped_ids = set()
+        m_keep = {}
+        l_skipped = []
         with open(self.sf_gff3) as fin_gene:
             for line in fin_gene:
                 if len(line.rstrip())<1:
                     continue
                 fields = line.split()
+                if s_chrms is not None:
+                    b_keep = m_keep.get(fields[0])
+                    if b_keep is None:
+                        b_keep = self._process_chrm_name2(fields[0]) in s_chrms
+                        m_keep[fields[0]] = b_keep
+                    if b_keep == False:
+                        l_skipped.append(line)
+                        if len(l_skipped) >= _SKIPPED_BUF_LINES:
+                            s_skipped_ids.update(_GENE_ID_RE.findall("".join(l_skipped)))
+                            s_skipped_ids.add("")
+                            l_skipped = []
+                        continue
 
                 if len(fields)<9:
                     continue
@@ -94,6 +146,8 @@ class GFF3():
                         gene_type=tt_fields[1]
                     if tt_fields[0] == "gene_name":
                         gene_name=tt_fields[1]
+                if s_chrms is not None:
+                    s_kept_ids.add(gene_id)
 
                 if region_type=="gene":
                     ####save the gene information
@@ -120,6 +174,31 @@ class GFF3():
                     if gene_id not in self.m_region_info:
                         self.m_region_info[gene_id]={}
                     self.m_region_info[gene_id][region_id]=(ori_start_pos, ori_end_pos)
+        if s_chrms is None:
+            return None
+        if len(l_skipped) > 0:
+            s_skipped_ids.update(_GENE_ID_RE.findall("".join(l_skipped)))
+            s_skipped_ids.add("")
+        return s_kept_ids, s_skipped_ids
+
+    #The chromosome names annotate_results will look up for sf_ori_rslt (column 1 of every
+    #line not starting with "#"), in both forms get_gene_id_type and query_by_position use.
+    def chrms_of_results(self, sf_ori_rslt):
+        s_chrms = set()
+        with open(sf_ori_rslt) as fin_rslt:
+            for line in fin_rslt:
+                if line[0] == "#":
+                    continue
+                fields = line.split(None, 1)
+                if len(fields) < 1:
+                    continue
+                s_chrms.update(self.chrm_forms(fields[0]))
+        return s_chrms
+
+    #The names chrms_of_results gives for one chromosome name.
+    def chrm_forms(self, chrm0):
+        chrm = self._process_chrm_name2(chrm0)
+        return (chrm, self._process_chrm_name2(chrm))
 ####
 
     # ##For each chrom, sort according to the start position of each region

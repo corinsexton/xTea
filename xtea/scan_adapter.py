@@ -68,24 +68,37 @@ def out_to_bed(out_path, bed_path, extnd):
 def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
                      threads=8, bwa=None, region=None, logfh=None,
                      disc_pos_out=None, disc_threshold=None, bed_by_family=None,
-                     bwa_threads=None, clip_sites_out=None, mosaic_polya=False):
+                     bwa_threads=None, clip_sites_out=None, mosaic_polya=False,
+                     realign_min_clip=None, rmsk_by_family=None):
     """Run one xtea-scan pass: clip-detect + concurrent realign to all families.
 
     cns_by_family: {"LINE1": path, "ALU": path, "SVA": path} (any subset).
     Writes `out_tsv` with rows: chrom \t pos \t family \t nL \t nR.
 
-    bwa_threads is the TOTAL bwa-realign core budget that xtea-scan divides across
-    the concurrent per-family bwa processes (e.g. 24 -> 8/8/8 for L1/Alu/SVA). It
-    defaults to `threads` because the realign runs AFTER the tiling scan finishes,
-    so it can use the whole allocation. Leaving it unset makes xtea-scan fall back
-    to its small internal default (4 -> 2/1/1), which starves the realign -- the
-    bug that made the WGS realign run on ~4 cores instead of the allocated 24.
+    bwa_threads is the bwa-realign core budget: xtea-scan realigns the families one
+    after another, each bwa on all of it. It defaults to `threads` because the realign
+    runs AFTER the tiling scan finishes, so it can use the whole allocation. Leaving it
+    unset makes xtea-scan fall back to its small internal default (4), which starves
+    the realign -- the bug that made the WGS realign run on ~4 cores instead of the
+    allocated 24.
 
     If disc_pos_out is given, the SAME pass also streams the discordant-read
     records (chrom read_pos is_rev mate_chrom mate_pos qname is_mate_rev) used by
     the A2 disc adapter -- so all BAM reading happens in this one scan. Set a low
     disc_threshold so the stream is a superset of what master's 100 kb same-chrom
     test counts (the adapter re-applies the exact threshold).
+
+    rmsk_by_family: {"ALU": (rmsk_out_path, extnd), ...}, the same mate-in-repeat intervals as
+    bed_by_family, but xtea-scan reads the RepeatMasker .out itself and widens each interval by
+    extnd, so no BED has to be written first (out_to_bed's conversion, done natively). A family
+    goes in one of the two maps, not both.
+
+    realign_min_clip (germline only): realign only the clip reads at positions holding at
+    least this many clipped reads. write_clip_candidate_list(min_clip=N) keeps a position only
+    if one family realigned >= N distinct reads there, which a position with fewer than N
+    clipped reads cannot reach, so its output is unchanged; the realign-out simply loses the
+    rows that list would drop. Leave it None whenever another reader wants every row (the
+    mosaic tally reads the realign-out at any count).
     """
     if bwa_threads is None:
         bwa_threads = threads
@@ -109,6 +122,11 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
             cmd += ["--alu-bed", str(bed_by_family["ALU"])]
         if "SVA" in bed_by_family:
             cmd += ["--sva-bed", str(bed_by_family["SVA"])]
+    if rmsk_by_family:
+        for fam, flag in (("LINE1", "l1"), ("ALU", "alu"), ("SVA", "sva")):
+            if fam in rmsk_by_family:
+                out_path, extnd = rmsk_by_family[fam]
+                cmd += [f"--{flag}-rmsk", str(out_path), f"--{flag}-rmsk-extnd", str(int(extnd))]
     # Mosaic (MOSAIC_PLAN M.1) needs two things this pass does not otherwise produce: the RAW
     # per-position clip counts it thresholds on, and the polyA tally that separates a mosaic
     # insertion from background at 1-5% VAF. Both are opt-in, so a germline pass is unchanged --
@@ -118,6 +136,8 @@ def run_scan_realign(scan_bin, bam, reference, cns_by_family, out_tsv,
         cmd += ["--clip-sites", str(clip_sites_out)]
     if mosaic_polya:
         cmd += ["--mosaic-polya"]
+    if realign_min_clip is not None and realign_min_clip > 1:
+        cmd += ["--realign-min-clip", str(int(realign_min_clip))]
     if bwa:
         cmd += ["--bwa", str(bwa)]
     if region:

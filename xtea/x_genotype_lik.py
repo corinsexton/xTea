@@ -76,7 +76,10 @@ import os
 import sys
 
 import numpy as np
-from scipy.special import betaincinv, betaln, gammaln
+
+# scipy is imported inside the functions that use it: the pipeline steps import this module
+# through x_gvcf / x_TEA_main, and most of them never genotype, so a module-level import
+# would make every step process pay scipy's import time.
 
 try:                                    # xtea.x_genotype_lik (package / CLI entry point)
     from . import x_vaf_site as xvs
@@ -115,6 +118,7 @@ def betabinom_logpmf(k, n, p, rho=DEFAULT_RHO):
     """log P(k | n) for a beta-binomial with mean p and intra-class correlation rho.
 
     rho <= 0 gives the binomial. n = 0 gives 0 (the read type contributes nothing)."""
+    from scipy.special import betaln, gammaln
     k = np.asarray(k, float)
     n = np.asarray(n, float)
     lc = gammaln(n + 1) - gammaln(k + 1) - gammaln(n - k + 1)
@@ -287,6 +291,7 @@ def genotype(counts, params, gq_cap=GQ_CAP):
     b_hom = w_sr * params["sr_hom"] + (1 - w_sr) * params["pe_hom"]
     alt = c[:, 0] + c[:, 2]
     ref = c[:, 1] + c[:, 3]
+    from scipy.special import betaincinv
     q_lo = betaincinv(alt + 0.5, ref + 0.5, 0.025)
     q_hi = betaincinv(alt + 0.5, ref + 0.5, 0.975)
     vaf_lo = np.where(none, np.nan, _bias_map(q_lo, b_het, b_hom))

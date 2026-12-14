@@ -1,6 +1,7 @@
 # build artifacts
 src/csrc/xtea_scan
 src/csrc/xtea_scan_dev
+src/csrc/.hts_flags
 src/csrc/*.o
 *.egg-info/
 

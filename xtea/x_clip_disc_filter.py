@@ -3440,7 +3440,11 @@ class XClipDiscFilter():
         cmd = [s_scan_bin, "--bam", " ".join(l_bams), "--reference", self.sf_reference,
                "--td-sites", sf_candidate_list, "--td-extnd", str(int(extnd)),
                "--td-clip-fastq", sf_clip_fq, "--td-disc-fa", sf_disc_fa,
-               "--threads", str(self.n_jobs)]
+               "--threads", str(self.n_jobs),
+               # parse_transduction_clip_algnmt drops every clip more than NEARBY_CLIP bp from its
+               # site before reading its alignment; xtea_scan writes those records as same-length
+               # all-N reads, kept in place, so bwa skips them without moving any other record.
+               "--td-near-clip", str(int(global_values.NEARBY_CLIP))]
         # The disc-pos stream is the legacy all_disc_pos.disc_pos file. Nothing downstream reads
         # it (the native pass keeps the anchors in memory), so it is written only when a caller
         # asks -- it exists for the oracle diff against the Python gather.

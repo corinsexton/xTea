@@ -85,6 +85,7 @@
 #include <unordered_map>
 #include <set>
 #include <algorithm>
+#include <atomic>
 #include <future>
 #include <unistd.h>
 
@@ -220,6 +221,12 @@ struct TdGatherEntry {
     std::string out_clip_fastq;  // == the legacy raw_candidate_sites_all_clip.fq
     std::string out_disc_fa;     // == the legacy raw_candidate_sites_all_disc.fa
     std::string out_disc_pos;    // optional: the legacy all_disc_pos.disc_pos, for oracle diffs
+    // >= 0: a clip record whose map_pos is more than near_clip bp from its site is written with
+    // an all-N sequence of the same length (qual kept). parse_transduction_clip_algnmt drops such
+    // records (NEARBY_CLIP) before it looks at the alignment, so only their bwa time changes.
+    // The record stays in place, so bwa's per-read-index tie-break and the length-based
+    // polyA/non-polyA split are unchanged. -1 (default) writes every sequence as it is.
+    long near_clip = -1;
 };
 
 struct TdGatherJob {
@@ -228,6 +235,7 @@ struct TdGatherJob {
     std::string out_clip_fastq;
     std::string out_disc_fa;
     std::string out_disc_pos;
+    long near_clip = -1;
     int threads = 1;
 };
 
@@ -281,21 +289,83 @@ inline std::vector<FetchRegion> build_fetch_plan(const TdSites& sites, long extn
     return fetch;
 }
 
-// One thread's stripe of the fetch plan.  This is collect_clipped_disc_reads_by_region
+// Cut every region longer than kTdMaxRegionSpan into consecutive sub-regions of at most that
+// span.  The first sub-region keeps the region's own_from; each later one gets own_from = its own
+// beg, so the ownership rule (a read belongs to a region iff its START is >= own_from) still hands
+// every read to exactly one sub-region, and walking the sub-regions in order yields the reads in
+// the order the whole region would: ascending start, ties in file order.  A single long region
+// (a pericentromeric mate pile-up spans megabases on chr1) is otherwise one indivisible piece of
+// work that one thread reads alone while the others wait.
+constexpr long kTdMaxRegionSpan = 250000;
+inline std::vector<FetchRegion> split_long_regions(std::vector<FetchRegion> in) {
+    std::vector<FetchRegion> out;
+    out.reserve(in.size());
+    for (auto& R : in) {
+        if (R.end - R.beg <= kTdMaxRegionSpan) { out.push_back(std::move(R)); continue; }
+        for (long b = R.beg; b < R.end; b += kTdMaxRegionSpan) {
+            const long e = std::min(R.end, b + kTdMaxRegionSpan);
+            out.push_back({R.chrom, R.tid, b, e, b == R.beg ? R.own_from : b});
+        }
+    }
+    return out;
+}
+
+// One open BAM (file, header, index, record buffer) per worker thread, reused for every chunk of
+// regions the thread claims, so the index is loaded once per thread rather than once per chunk.
+struct TdBamReader {
+    samFile* fp = nullptr;
+    sam_hdr_t* hdr = nullptr;
+    hts_idx_t* idx = nullptr;
+    bam1_t* b = nullptr;
+    TdBamReader(const std::string& bam, const std::string& reference) {
+        fp = sam_open(bam.c_str(), "r");
+        if (!fp) return;
+        if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
+        hdr = sam_hdr_read(fp);
+        if (!hdr) return;
+        idx = sam_index_load(fp, bam.c_str());
+        if (!idx) return;
+        b = bam_init1();
+    }
+    bool ok() const { return b != nullptr; }
+    ~TdBamReader() {
+        if (b) bam_destroy1(b);
+        if (idx) hts_idx_destroy(idx);
+        if (hdr) sam_hdr_destroy(hdr);
+        if (fp) sam_close(fp);
+    }
+    TdBamReader(const TdBamReader&) = delete;
+    TdBamReader& operator=(const TdBamReader&) = delete;
+};
+
+// Region chunks handed to worker threads on demand.  The plan is cut into contiguous chunks of
+// nearly equal region count, more chunks than threads, and each thread takes the next unclaimed
+// chunk when it finishes one.  Windows differ widely in depth and read count, so equal static
+// blocks left threads idle at the end of a pass; claiming small chunks evens the load.  Each
+// chunk keeps its own output, and outputs are merged in chunk order, which is plan order, so the
+// result does not depend on which thread ran which chunk.  Chunks are small (a few regions each,
+// often one) because the work is concentrated: a handful of deep neighbouring windows, or a
+// long split region's consecutive pieces, would otherwise share one chunk and one thread, and
+// a plan's regions on contigs with no reads (mates elsewhere in the genome) count toward a chunk
+// while costing nothing.  The per-chunk cost is one small map in collect and, in the mate pass,
+// a part file only when the chunk finds a record.
+constexpr size_t kTdChunksPerThread = 256;
+inline size_t td_chunk_count(size_t n_regions, int nthreads) {
+    return std::max<size_t>(1, std::min(n_regions, (size_t)nthreads * kTdChunksPerThread));
+}
+
+// One chunk [lo, hi) of the fetch plan.  This is collect_clipped_disc_reads_by_region
 // (x_clip_disc_filter.py:80) read for read, including its control flow: a gate failure on either
 // clip side `continue`s the WHOLE read, so it also suppresses that read's disc record.
-inline bool collect_stripe(const std::string& bam, const std::string& reference,
+inline bool collect_stripe(TdBamReader& rd,
                            const std::vector<FetchRegion>& fetch, size_t lo, size_t hi,
                            long extnd, const TdSites& sites,
                            std::map<std::string, ChromEvents>& out) {
-    samFile* fp = sam_open(bam.c_str(), "r");
-    if (!fp) return false;
-    if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
-    sam_hdr_t* hdr = sam_hdr_read(fp);
-    if (!hdr) { sam_close(fp); return false; }
-    hts_idx_t* idx = sam_index_load(fp, bam.c_str());
-    if (!idx) { sam_hdr_destroy(hdr); sam_close(fp); return false; }
-    bam1_t* b = bam_init1();
+    if (!rd.ok()) return false;
+    samFile* fp = rd.fp;
+    sam_hdr_t* hdr = rd.hdr;
+    hts_idx_t* idx = rd.idx;
+    bam1_t* b = rd.b;
     std::string sseq, squal;
     for (size_t ri = lo; ri < hi; ++ri) {
         const FetchRegion& R = fetch[ri];
@@ -407,8 +477,6 @@ inline bool collect_stripe(const std::string& bam, const std::string& reference,
         }
         hts_itr_destroy(it);
     }
-    bam_destroy1(b);
-    hts_idx_destroy(idx); sam_hdr_destroy(hdr); sam_close(fp);
     return true;
 }
 
@@ -458,6 +526,7 @@ inline bool fan_entry(const TdGatherEntry& E, const TdSites& S,
         if (dp) std::fclose(dp);
         return false;
     }
+    std::string nseq;
     for (const auto& chrom : S.chrom_order) {
         auto eit = ev.find(chrom);
         if (eit == ev.end()) continue;
@@ -477,9 +546,14 @@ inline bool fan_entry(const TdGatherEntry& E, const TdSites& S,
                 if (p->ref_end <= wbeg) continue;
                 const long idx = nc++;                    // burns even when !emit
                 if (!p->emit || !fq) continue;
+                const char* seq = p->seq.c_str();
+                if (E.near_clip >= 0 && std::labs(p->map_pos - C) > E.near_clip) {
+                    nseq.assign(p->seq.size(), 'N');
+                    seq = nseq.c_str();
+                }
                 std::fprintf(fq, "@%s~%ld~%c~%d~%ld~%ld~%zu\n%s\n+\n%s\n",
                              chrom.c_str(), p->map_pos, p->side, p->is_rc, C, idx, bi,
-                             p->seq.c_str(), p->qual.c_str());
+                             seq, p->qual.c_str());
                 ++st.n_fq;
             }
             auto alo = std::lower_bound(anchors.begin(), anchors.end(), wbeg - max_anchor_span,
@@ -610,40 +684,48 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
         const bool b_with_chr = (sam_hdr_name2tid(hdr0, "chr1") >= 0);   // is_chrm_contain_chr
         const int nref = sam_hdr_nref(hdr0);
 
-        std::vector<FetchRegion> fetch = build_fetch_plan(uni, max_extnd, hdr0, b_with_chr);
+        std::vector<FetchRegion> fetch = split_long_regions(build_fetch_plan(uni, max_extnd, hdr0, b_with_chr));
         const auto t_collect0 = clk::now();
 
         // ---- collect, striped ----
         std::map<std::string, ChromEvents> ev;
         {
             const int nthreads = std::max(1, std::min<int>(threads, (int)std::max<size_t>(fetch.size(), 1)));
-            std::vector<std::future<std::pair<bool, std::map<std::string, ChromEvents>>>> futs;
+            const size_t nchunks = td_chunk_count(fetch.size(), nthreads);
+            std::vector<std::map<std::string, ChromEvents>> chunk_ev(nchunks);
+            std::atomic<size_t> next_chunk{0};
+            std::vector<std::future<bool>> futs;
             for (int ti = 0; ti < nthreads; ++ti) {
-                const size_t lo = fetch.size() * ti / nthreads;
-                const size_t hi = fetch.size() * (ti + 1) / nthreads;
-                futs.push_back(std::async(std::launch::async, [&, lo, hi]() {
-                    std::map<std::string, ChromEvents> local;
-                    const bool ok = collect_stripe(bams[bi], reference, fetch, lo, hi, max_extnd, uni, local);
-                    return std::make_pair(ok, std::move(local));
+                futs.push_back(std::async(std::launch::async, [&]() {
+                    TdBamReader rd(bams[bi], reference);
+                    if (!rd.ok()) return false;
+                    for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) {
+                        const size_t lo = fetch.size() * c / nchunks;
+                        const size_t hi = fetch.size() * (c + 1) / nchunks;
+                        if (!collect_stripe(rd, fetch, lo, hi, max_extnd, uni, chunk_ev[c])) return false;
+                    }
+                    return true;
                 }));
             }
-            // Stripes are contiguous slices of a plan that walks each contig's regions in
-            // ascending order, and accumulation is per contig, so merging in thread order
+            bool ok = true;
+            for (auto& f : futs) ok = f.get() && ok;
+            if (!ok) {
+                std::fprintf(stderr, "[td-gather] error: collection failed on %s\n", bams[bi].c_str());
+                sam_hdr_destroy(hdr0); sam_close(fp0); return false;
+            }
+            // Chunks are contiguous slices of a plan that walks each contig's regions in
+            // ascending order, and accumulation is per contig, so merging in chunk order
             // restores per-contig ascending order -- the order a per-candidate pysam fetch sees.
-            // (A stripe may straddle two contigs; that is harmless for the same reason.)
-            for (auto& f : futs) {
-                auto pr = f.get();
-                if (!pr.first) {
-                    std::fprintf(stderr, "[td-gather] error: collection failed on %s\n", bams[bi].c_str());
-                    sam_hdr_destroy(hdr0); sam_close(fp0); return false;
-                }
-                for (auto& kv : pr.second) {
+            // (A chunk may straddle two contigs; that is harmless for the same reason.)
+            for (auto& chunk : chunk_ev) {
+                for (auto& kv : chunk) {
                     ChromEvents& dst = ev[kv.first];
                     dst.clips.insert(dst.clips.end(), std::make_move_iterator(kv.second.clips.begin()),
                                      std::make_move_iterator(kv.second.clips.end()));
                     dst.anchors.insert(dst.anchors.end(), std::make_move_iterator(kv.second.anchors.begin()),
                                        std::make_move_iterator(kv.second.anchors.end()));
                 }
+                chunk.clear();
             }
         }
         // Belt and braces: the merge above is already ascending, and a stable sort cannot
@@ -712,86 +794,91 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                     prev_end = end;
                 }
             }
+            mreg = split_long_regions(std::move(mreg));
             const int nthreads = std::max(1, std::min<int>(threads, (int)std::max<size_t>(mreg.size(), 1)));
-            // Each stripe writes its own part file PER ENTRY and the parts are concatenated in
-            // stripe order; stripes are contiguous in an already-ordered region list, so that IS
+            const size_t nchunks = td_chunk_count(mreg.size(), nthreads);
+            // Each chunk writes its own part file PER ENTRY and the parts are concatenated in
+            // chunk order; chunks are contiguous in an already-ordered region list, so that IS
             // the (contig, position) order.  Parts rather than in-memory buffers because the
             // merged FASTA is ~1 GB per family on WGS.
             std::vector<std::vector<std::string>> parts(entries.size(),
-                                                        std::vector<std::string>(nthreads));
+                                                        std::vector<std::string>(nchunks));
+            for (size_t ei = 0; ei < entries.size() && !mreg.empty(); ++ei) {
+                if (entries[ei].out_disc_fa.empty()) continue;
+                for (size_t c = 0; c < nchunks; ++c)
+                    parts[ei][c] = entries[ei].out_disc_fa + ".part" + std::to_string(bi) + "_"
+                                 + std::to_string(c);
+            }
+            // written[ei][c] marks the part files this call created; only those are read back, so
+            // a stale file left under a part name by an earlier run is never concatenated.
+            std::vector<std::vector<char>> written(entries.size(), std::vector<char>(nchunks, 0));
+            std::atomic<size_t> next_chunk{0};
             std::vector<std::future<bool>> futs;
             for (int ti = 0; ti < nthreads && !mreg.empty(); ++ti) {
-                std::vector<std::string> myparts(entries.size());
-                for (size_t ei = 0; ei < entries.size(); ++ei) {
-                    if (entries[ei].out_disc_fa.empty()) continue;
-                    myparts[ei] = entries[ei].out_disc_fa + ".part" + std::to_string(bi) + "_"
-                                + std::to_string(ti);
-                    parts[ei][ti] = myparts[ei];
-                }
-                const size_t lo = mreg.size() * ti / nthreads;
-                const size_t hi = mreg.size() * (ti + 1) / nthreads;
-                futs.push_back(std::async(std::launch::async, [&, lo, hi, myparts]() {
-                    std::vector<FILE*> out(entries.size(), nullptr);
-                    bool opened = true;
-                    for (size_t ei = 0; ei < entries.size(); ++ei) {
-                        if (myparts[ei].empty()) continue;
-                        out[ei] = std::fopen(myparts[ei].c_str(), "w");
-                        if (!out[ei]) opened = false;
-                    }
-                    auto close_all = [&]() { for (FILE* f : out) if (f) std::fclose(f); };
-                    if (!opened) { close_all(); return false; }
-                    samFile* fp = sam_open(bams[bi].c_str(), "r");
-                    if (!fp) { close_all(); return false; }
-                    if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
-                    sam_hdr_t* hdr = sam_hdr_read(fp);
-                    if (!hdr) { sam_close(fp); close_all(); return false; }
-                    hts_idx_t* idx = sam_index_load(fp, bams[bi].c_str());
-                    if (!idx) { sam_hdr_destroy(hdr); sam_close(fp); close_all(); return false; }
-                    bam1_t* b = bam_init1();
+                futs.push_back(std::async(std::launch::async, [&]() {
+                    TdBamReader rd(bams[bi], reference);
+                    if (!rd.ok()) return false;
+                    samFile* fp = rd.fp;
+                    hts_idx_t* idx = rd.idx;
+                    bam1_t* b = rd.b;
                     std::string mseq;
-                    for (size_t ri = lo; ri < hi; ++ri) {
-                        hts_itr_t* it = sam_itr_queryi(idx, mreg[ri].tid, mreg[ri].beg, mreg[ri].end);
-                        if (!it) continue;
-                        while (sam_itr_next(fp, it, b) >= 0) {
-                            const bam1_t* r = b;
-                            // Master excludes secondary/supplementary here for a measured
-                            // reason: a soft-clipped supplementary carries the full query
-                            // sequence and would emit a byte-identical duplicate record,
-                            // inflating that site's disc support (x_alignments.py:439-456).
-                            if (r->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY)) continue;
-                            if (r->core.pos < mreg[ri].own_from) continue;
-                            const int is_first = (r->core.flag & BAM_FREAD1) ? 1 : 0;
-                            const std::string key = std::string(bam_get_qname(r)) + "~"
-                                                  + std::to_string(is_first);
-                            // The sequence is decoded at most once per read, however many
-                            // entries claim it -- that, and the single BGZF decode above, are
-                            // the whole saving.
-                            bool decoded = false;
-                            for (size_t ei = 0; ei < entries.size(); ++ei) {
-                                if (!out[ei]) continue;
-                                auto nit = needs[ei].find(key);
-                                if (nit == needs[ei].end()) continue;
-                                // The bin parse only admitted records whose mate_chrm was this
-                                // contig, so a same-name read elsewhere in the genome is not a hit.
-                                if (nit->second.mate_chrm != mreg[ri].chrom) continue;
-                                if (!decoded) {
-                                    const uint8_t* s = bam_get_seq(r); const int L = r->core.l_qseq;
-                                    mseq.clear();
-                                    for (int i = 0; i < L; ++i) mseq += seq_nt16_str[bam_seqi(s, i)];
-                                    decoded = true;
+                    std::vector<FILE*> out(entries.size(), nullptr);
+                    auto close_all = [&]() {
+                        for (FILE*& f : out) if (f) { std::fclose(f); f = nullptr; }
+                    };
+                    for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) {
+                        const size_t lo = mreg.size() * c / nchunks;
+                        const size_t hi = mreg.size() * (c + 1) / nchunks;
+                        for (size_t ri = lo; ri < hi; ++ri) {
+                            hts_itr_t* it = sam_itr_queryi(idx, mreg[ri].tid, mreg[ri].beg, mreg[ri].end);
+                            if (!it) continue;
+                            while (sam_itr_next(fp, it, b) >= 0) {
+                                const bam1_t* r = b;
+                                // Master excludes secondary/supplementary here for a measured
+                                // reason: a soft-clipped supplementary carries the full query
+                                // sequence and would emit a byte-identical duplicate record,
+                                // inflating that site's disc support (x_alignments.py:439-456).
+                                if (r->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY)) continue;
+                                if (r->core.pos < mreg[ri].own_from) continue;
+                                const int is_first = (r->core.flag & BAM_FREAD1) ? 1 : 0;
+                                const std::string key = std::string(bam_get_qname(r)) + "~"
+                                                      + std::to_string(is_first);
+                                // The sequence is decoded at most once per read, however many
+                                // entries claim it -- that, and the single BGZF decode above, are
+                                // the whole saving.
+                                bool decoded = false;
+                                for (size_t ei = 0; ei < entries.size(); ++ei) {
+                                    if (parts[ei][c].empty()) continue;
+                                    auto nit = needs[ei].find(key);
+                                    if (nit == needs[ei].end()) continue;
+                                    // The bin parse only admitted records whose mate_chrm was this
+                                    // contig, so a same-name read elsewhere in the genome is not a hit.
+                                    if (nit->second.mate_chrm != mreg[ri].chrom) continue;
+                                    if (!decoded) {
+                                        const uint8_t* s = bam_get_seq(r); const int L = r->core.l_qseq;
+                                        mseq.clear();
+                                        for (int i = 0; i < L; ++i) mseq += seq_nt16_str[bam_seqi(s, i)];
+                                        decoded = true;
+                                    }
+                                    // A part file is created on the chunk's first record, so the
+                                    // many chunks that find nothing (mates on contigs this BAM has
+                                    // no reads for) cost no file at all.
+                                    if (!out[ei]) {
+                                        out[ei] = std::fopen(parts[ei][c].c_str(), "w");
+                                        if (!out[ei]) { hts_itr_destroy(it); close_all(); return false; }
+                                        written[ei][c] = 1;
+                                    }
+                                    for (const auto& S : nit->second.sites)
+                                        std::fprintf(out[ei], ">%s~%d~%d~%d~%d~%d~%ld~%s~%ld~%zu\n%s\n",
+                                                     bam_get_qname(r), is_first, S.b_lclip, S.b_rclip,
+                                                     S.anchor_rc, S.mate_rc, S.anchor_map_pos,
+                                                     S.ins_chrm.c_str(), S.ins_pos, bi, mseq.c_str());
                                 }
-                                for (const auto& S : nit->second.sites)
-                                    std::fprintf(out[ei], ">%s~%d~%d~%d~%d~%d~%ld~%s~%ld~%zu\n%s\n",
-                                                 bam_get_qname(r), is_first, S.b_lclip, S.b_rclip,
-                                                 S.anchor_rc, S.mate_rc, S.anchor_map_pos,
-                                                 S.ins_chrm.c_str(), S.ins_pos, bi, mseq.c_str());
                             }
+                            hts_itr_destroy(it);
                         }
-                        hts_itr_destroy(it);
+                        close_all();
                     }
-                    bam_destroy1(b);
-                    hts_idx_destroy(idx); sam_hdr_destroy(hdr); sam_close(fp);
-                    close_all();
                     return true;
                 }));
             }
@@ -811,8 +898,9 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                     sam_hdr_destroy(hdr0); sam_close(fp0); return false;
                 }
                 size_t n_fa_bytes = 0;
-                for (const auto& part : parts[ei]) {
-                    if (part.empty()) continue;
+                for (size_t c = 0; c < parts[ei].size(); ++c) {
+                    const std::string& part = parts[ei][c];
+                    if (part.empty() || !written[ei][c]) continue;
                     FILE* in = std::fopen(part.c_str(), "r");
                     if (!in) continue;
                     size_t got;
@@ -852,7 +940,7 @@ inline bool run_td_gather(const std::vector<std::string>& bams, const std::strin
     E.tag = "td";
     E.sites_file = J.sites_file; E.extnd = J.extnd;
     E.out_clip_fastq = J.out_clip_fastq; E.out_disc_fa = J.out_disc_fa;
-    E.out_disc_pos = J.out_disc_pos;
+    E.out_disc_pos = J.out_disc_pos; E.near_clip = J.near_clip;
     return run_td_gather_multi(bams, reference, {E}, J.threads);
 }
 

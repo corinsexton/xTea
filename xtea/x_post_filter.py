@@ -19,6 +19,7 @@
 ####
 
 import global_values
+import step_gate
 from x_annotation import *
 from x_black_list import *
 from x_rep_type import *
@@ -390,6 +391,18 @@ class XPostFilter():
                            sf_new_out, b_tumor=False):
         #1. for two side cases, filter out the polyA dominant ones
         #2. for single-end cases, filter out those fall in same type of reference copies
+        # The repeat annotation and the blacklist depend only on fixed inputs, so they are
+        # loaded before the step's input file is read (see step_gate).
+        if (i_rep_type & 1) != 0:
+            i_min_copy_len=self.L1_min_ref_copy_len #set a smaller value
+            xannotation = self.construct_interval_tree(sf_rmsk, i_min_copy_len, self.b_rslt_with_chr,
+                                                       self.L1_boundary_extnd)
+        else:
+            xannotation = self.construct_interval_tree(sf_rmsk, i_min_copy_len, self.b_rslt_with_chr)
+        x_blklist=XBlackList()
+        x_blklist.load_index_regions(sf_black_list)
+        step_gate.wait_go()
+
         xtea_parser=XTEARsltParser()
         xtea_parser.set_rep_support_type(self._two_side, self._one_half_side, self._one_side, self._other)
         l_old_rcd=xtea_parser.load_in_xTEA_rslt(sf_xtea_rslt)
@@ -399,24 +412,15 @@ class XPostFilter():
         l_types = af_filter.get_rep_type()
         m_cutoff = af_filter.get_cutoff_by_type(l_types, b_tumor)
 
-        #load in the blacklist regions
-        x_blklist=XBlackList()
-        x_blklist.load_index_regions(sf_black_list)
-
 ####Hard code here !!!!!!!!!!!
         if (i_rep_type & 1) != 0:
-            i_min_copy_len=self.L1_min_ref_copy_len #set a smaller value
             sf_td_new_sites=sf_xtea_rslt+global_values.TD_NON_SIBLING_SUFFIX+ global_values.TD_NEW_SITES_SUFFIX
-            xannotation = self.construct_interval_tree(sf_rmsk, i_min_copy_len, self.b_rslt_with_chr,
-                                                       self.L1_boundary_extnd)
             self.post_processing_L1(l_old_rcd, xtea_parser, xtprt_filter, af_filter, xannotation,
                                     m_cutoff, f_cov, x_blklist, b_tumor, sf_new_out, sf_td_new_sites)
         elif (i_rep_type & 4) != 0:
-            xannotation = self.construct_interval_tree(sf_rmsk, i_min_copy_len, self.b_rslt_with_chr)
             self.post_processing_SVA(l_old_rcd, xtea_parser, xtprt_filter, af_filter, xannotation,
                                      m_cutoff, f_cov, x_blklist, b_tumor, sf_new_out)
         else:
-            xannotation = self.construct_interval_tree(sf_rmsk, i_min_copy_len, self.b_rslt_with_chr)
             self.post_processing_Alu(l_old_rcd, xtea_parser, xtprt_filter, af_filter, xannotation,
                                      m_cutoff, f_cov, x_blklist, sf_new_out)
 ####

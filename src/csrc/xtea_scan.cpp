@@ -81,6 +81,10 @@ struct Options {
     // per-family repeat-annotation BEDs (extended, from .out) for
     // mate_in_rep_clip_cnt; indexed L1=0, Alu=1, SVA=2 (matches fams order).
     std::string l1_bed, alu_bed, sva_bed;
+    // or the RepeatMasker .out itself, with each family's boundary extend (--*-rmsk), read
+    // into the same index as the BED that scan_adapter.out_to_bed would have written.
+    std::string l1_rmsk, alu_rmsk, sva_rmsk;
+    long rmsk_extnd[3] = {0, 0, 0};
     std::string disc_pos_in, mate_fastq, realign_fastq_in;  // Part 2: mate-gather + realign-any-fastq
     std::string clip_realign_sam;  // move B.1: write per-family clip-realign SAM to <prefix><FAM>.sam
     // move B.1 cns-emit: reproduce cns_filter's temp_clip.sam/temp_disc.sam from the scan pass.
@@ -90,6 +94,7 @@ struct Options {
     // Python clip gather and its 50 Mb-bin disc mate gather.
     std::string td_sites, td_clip_fastq, td_disc_fa, td_disc_pos_out, td_manifest;
     long td_extnd = 400;
+    long td_near_clip = -1;  // --td-near-clip: N-mask clip records farther than this from the site
     long cns_extnd = 400;
     int cns_sample = 0;
     int min_clip_mapq = kMinClipMapqDefault, min_disc_mapq = kMinDiscMapqDefault;
@@ -101,6 +106,11 @@ struct Options {
     // MOSAIC_PLAN.md M.0. Both default OFF, and for different reasons -- see usage().
     bool mosaic_polya = false;       // --mosaic-polya: append npL/npR to --realign-out
     bool clip_polya_filter = false;  // --clip-polya-filter: master's short-clip gate on the realign FASTQ
+    // --realign-min-clip N: realign only the clip FASTQ records whose (chrom,pos) carries at
+    // least N records. A site's per-family nL+nR counts distinct realigned qnames among those
+    // records, so it can never exceed that number; a caller that keeps only sites with
+    // nL+nR >= N loses nothing. 0/1 = realign every record (the default).
+    int realign_min_clip = 0;
 };
 
 struct Region { std::string chrom; hts_pos_t start, end; };
@@ -120,6 +130,9 @@ struct TileResult {
     // Emitted as the 6th realign-out column, which is the only reason this was ever
     // called "col5" -- a column position, not a concept.
     std::map<std::pair<int, hts_pos_t>, int> clip_matein;
+    // # clip FASTQ records written per site, only with --realign-min-clip > 1. A site is owned
+    // by one tile, so a tile's counts are complete for its sites (summed over input files).
+    std::map<std::pair<int, hts_pos_t>, int> fq_cnt;
     std::vector<ClipRec> clip_recs;   // only if --out
     std::vector<DiscRec> disc_recs;   // only if --out
     std::string fastq_buf;            // only if streaming clip FASTQ
@@ -171,6 +184,76 @@ std::optional<Region> parse_region(std::string_view s) {
 // timing, so the same reads could give different counts run to run, and CRAM, which decodes at
 // a different pace, diverged from BAM. Any query on a chromosome with >1 region triggers its
 // build; the coordinates do not matter. Returns false only if htslib fails to allocate.
+// Python str.split()'s ASCII whitespace: \t \n \v \f \r, space, and \x1c-\x1f.
+inline bool py_split_space(unsigned char c) {
+    return c == ' ' || (c >= '\t' && c <= '\r') || (c >= 0x1c && c <= 0x1f);
+}
+
+// Python int() on one decimal token: an optional sign, then digits with single '_' only
+// between digits. False where int() would raise ValueError.
+bool py_int_token(const char* b, const char* e, long long& v) {
+    bool neg = false;
+    if (b < e && (*b == '+' || *b == '-')) { neg = (*b == '-'); ++b; }
+    if (b == e || *b < '0' || *b > '9') return false;
+    long long x = 0;
+    bool after_us = false;
+    for (; b < e; ++b) {
+        if (*b == '_') { if (after_us) return false; after_us = true; continue; }
+        if (*b < '0' || *b > '9') return false;
+        after_us = false;
+        if (x < (1LL << 60)) x = x * 10 + (*b - '0');  // saturate: far past any coordinate
+    }
+    if (after_us) return false;
+    v = neg ? -x : x;
+    return true;
+}
+
+// Load a RepeatMasker .out straight into a regidx, inserting exactly the intervals that
+// scan_adapter.out_to_bed writes as BED and regidx_parse_bed then reads back: a line with
+// at least 7 whitespace-separated fields whose 6th and 7th parse as integers gives
+// chrom = field 5, beg = max(0, start - extnd), end = end + extnd - 1 (0-based inclusive).
+// Header lines fail the integer parse and are skipped, as there; a chrom starting with '#'
+// is skipped because the BED reader takes such a line as a comment. Only overlap is ever
+// asked of the index, so insertion order (the BED was sorted) does not matter.
+regidx_t* regidx_from_rmsk_out(const std::string& path, long extnd) {
+    FILE* fp = std::fopen(path.c_str(), "r");
+    if (!fp) return nullptr;
+    regidx_t* idx = regidx_init(nullptr, regidx_parse_bed, nullptr, 0, nullptr);
+    if (!idx) { std::fclose(fp); return nullptr; }
+    char* line = nullptr;
+    size_t cap = 0;
+    ssize_t n;
+    bool ok = true;
+    while ((n = getline(&line, &cap, fp)) != -1) {
+        const char* tb[7];
+        const char* te[7];
+        int nt = 0;
+        const char* p = line;
+        const char* end = line + n;
+        while (nt < 7) {
+            while (p < end && py_split_space((unsigned char)*p)) ++p;
+            if (p >= end) break;
+            tb[nt] = p;
+            while (p < end && !py_split_space((unsigned char)*p)) ++p;
+            te[nt] = p;
+            ++nt;
+        }
+        if (nt < 7) continue;
+        long long start, stop;
+        if (!py_int_token(tb[5], te[5], start) || !py_int_token(tb[6], te[6], stop)) continue;
+        if (*tb[4] == '#') continue;
+        long long b = start - extnd;
+        if (b < 0) b = 0;
+        if (regidx_push(idx, (char*)tb[4], (char*)te[4] - 1, (hts_pos_t)b,
+                        (hts_pos_t)(stop + extnd - 1), nullptr) < 0) { ok = false; break; }
+    }
+    std::free(line);
+    if (std::ferror(fp)) ok = false;
+    std::fclose(fp);
+    if (!ok) { regidx_destroy(idx); return nullptr; }
+    return idx;
+}
+
 bool regidx_prebuild(regidx_t* idx) {
     int n = 0;
     char** names = regidx_seq_names(idx, &n);   // owned by idx; not freed here
@@ -219,10 +302,11 @@ inline bool clip_passes_polya_gate(const bam1_t* b, bool left, int clen) {
     return xtea::cns::contain_enough_A_T(seq, clen);
 }
 
-void append_clip_fastq(std::string& buf, const bam1_t* b, bool left, int clen,
+// Returns whether a record was written: with polya_gate on, a short clip that is not polyA is dropped.
+bool append_clip_fastq(std::string& buf, const bam1_t* b, bool left, int clen,
                        const char* chrom, hts_pos_t pos, char side, int is_rev,
                        bool polya_gate = false) {
-    if (polya_gate && !clip_passes_polya_gate(b, left, clen)) return;
+    if (polya_gate && !clip_passes_polya_gate(b, left, clen)) return false;
     const uint8_t* s = bam_get_seq(b); const uint8_t* q = bam_get_qual(b);
     const int qlen = b->core.l_qseq; const int off = left ? 0 : (qlen - clen);
     const bool have_q = (q && q[0] != 0xff);
@@ -233,12 +317,14 @@ void append_clip_fastq(std::string& buf, const bam1_t* b, bool left, int clen,
     for (int i = 0; i < clen; ++i) buf += have_q ? (char)(q[off + i] + 33) : 'I';
     buf += '\n';
     (void)is_rev;
+    return true;
 }
 
 void scan_tile(const Tile& tile, const Options& o, samFile* fp, hts_idx_t* idx, sam_hdr_t* hdr,
                TileResult& res, ConcFile* fastq, ConcFile* discposf,
                regidx_t* const rep_idx[3]) {
     const bool want_fastq = (fastq != nullptr);
+    const bool want_fq_cnt = want_fastq && o.realign_min_clip > 1;
     const bool want_out = !o.out.empty();
     // per-thread regidx iterators (regidx_t is shared read-only; each iterator
     // holds per-query scratch state, so it must be thread-local to this tile).
@@ -304,7 +390,9 @@ void scan_tile(const Tile& tile, const Options& o, samFile* fp, hts_idx_t* idx, 
                     add_matein(r->core.tid, cp);
                     if (want_out) res.clip_recs.push_back({r->core.tid, cp, 'L', is_rev, clen, bam_get_qname(r)});
                     if (want_fastq && op0 == BAM_CSOFT_CLIP) {
-                        append_clip_fastq(res.fastq_buf, r, true, clen, chrom, cp, 'L', is_rev, o.clip_polya_filter);
+                        if (append_clip_fastq(res.fastq_buf, r, true, clen, chrom, cp, 'L', is_rev, o.clip_polya_filter)
+                            && want_fq_cnt)
+                            res.fq_cnt[{r->core.tid, cp}] += 1;
                         if (res.fastq_buf.size() >= kFlushBytes) { fastq->append(res.fastq_buf); res.fastq_buf.clear(); }
                     }
                 }
@@ -324,7 +412,9 @@ void scan_tile(const Tile& tile, const Options& o, samFile* fp, hts_idx_t* idx, 
                     add_matein(r->core.tid, cp);
                     if (want_out) res.clip_recs.push_back({r->core.tid, cp, 'R', is_rev, clen, bam_get_qname(r)});
                     if (want_fastq && opN == BAM_CSOFT_CLIP) {
-                        append_clip_fastq(res.fastq_buf, r, false, clen, chrom, cp, 'R', is_rev, o.clip_polya_filter);
+                        if (append_clip_fastq(res.fastq_buf, r, false, clen, chrom, cp, 'R', is_rev, o.clip_polya_filter)
+                            && want_fq_cnt)
+                            res.fq_cnt[{r->core.tid, cp}] += 1;
                         if (res.fastq_buf.size() >= kFlushBytes) { fastq->append(res.fastq_buf); res.fastq_buf.clear(); }
                     }
                 }
@@ -521,8 +611,11 @@ void usage(FILE* f) {
       "  realign: [--realign-out F --l1-cns FA --alu-cns FA --sva-cns FA [--bwa PATH] [--bwa-threads N]]\n"
       "  mate-in-rep: [--l1-bed F --alu-bed F --sva-bed F]  (mate_in_rep_clip_cnt: # clipped reads whose\n"
       "           mate lands in ANY given family's repeat annotation; 6th realign-out column)\n"
+      "           [--l1-rmsk F --alu-rmsk F --sva-rmsk F [--l1-rmsk-extnd N ...]]  the same from a\n"
+      "           RepeatMasker .out, each interval widened by N (default 0) on both sides\n"
       "  td-gather: --td-sites SITES [--td-extnd N] [--td-clip-fastq F] [--td-disc-fa F]\n"
-      "           [--td-disc-pos F]  (transduction read gather; SITES order is significant)\n"
+      "           [--td-disc-pos F] [--td-near-clip N]  (transduction read gather; SITES order is\n"
+      "           significant; --td-near-clip writes clips > N bp from their site as all-N)\n"
       "           --td-manifest F    several families in ONE decode; per line, whitespace-sep:\n"
       "                              tag sites_file extnd clip_fastq disc_fa [disc_pos], '-' = none\n"
       "  mosaic:  [--mosaic-polya]        append npL/npR (per-side polyA-bearing realigned clip\n"
@@ -537,7 +630,81 @@ void usage(FILE* f) {
       "                                   after the chr1/WGS delta is measured, not blind.\n"
       "  tuning:  [--threads N] [--tile-size BP] [--min-clip-mapq N] [--min-disc-mapq N]\n"
       "           [--disc-threshold N] [--no-baseq] [--no-clip-supplementary]\n"
+      "           [--realign-min-clip N]  realign only clip FASTQ records whose site has >= N\n"
+      "                                   records (sites below N cannot reach nL+nR >= N)\n"
       "region coords 0-based half-open. clip-sites/disc-sites/out are deterministic across --threads.\n");
+}
+
+// --realign-min-clip: copy the clip FASTQ to a temp file, keeping only the records whose
+// (chrom,pos) has >= min_n records (fq_cnt, summed in scan_tile). One sequential pass; record
+// order is kept. A header that does not parse as name~chrom~pos~side is kept (it would be
+// skipped by realign_sites_file's parse anyway). Returns the temp path, or "" on an I/O error.
+std::string filter_fastq_by_site_count(const std::string& in_path,
+                                       const std::vector<TileResult>& results,
+                                       sam_hdr_t* hdr, int min_n) {
+    const int nref = sam_hdr_nref(hdr);
+    std::vector<std::vector<hts_pos_t>> keep(nref > 0 ? nref : 0);
+    for (const auto& r : results)
+        for (const auto& kv : r.fq_cnt)
+            if (kv.second >= min_n && kv.first.first >= 0 && kv.first.first < nref)
+                keep[kv.first.first].push_back(kv.first.second);
+    for (auto& v : keep) std::sort(v.begin(), v.end());
+    char tmpl[] = "/tmp/xtea_clipfq_min_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return std::string();
+    close(fd);
+    FILE* in = std::fopen(in_path.c_str(), "r");
+    FILE* out = std::fopen(tmpl, "w");
+    if (!in || !out) { if (in) std::fclose(in); if (out) std::fclose(out); ::unlink(tmpl); return std::string(); }
+    std::vector<char> obuf(1 << 20);
+    setvbuf(out, obuf.data(), _IOFBF, obuf.size());
+    char* line[4] = {nullptr, nullptr, nullptr, nullptr}; size_t cap[4] = {0, 0, 0, 0};
+    ssize_t len[4];
+    long n_in = 0, n_out = 0;
+    std::string chrom;
+    int last_tid = -1;
+    for (;;) {
+        len[0] = getline(&line[0], &cap[0], in);
+        if (len[0] == -1) break;
+        bool short_rec = false;
+        for (int k = 1; k < 4; ++k) {
+            len[k] = getline(&line[k], &cap[k], in);
+            if (len[k] == -1) { short_rec = true; break; }
+        }
+        if (short_rec) break;
+        ++n_in;
+        bool pass = true;
+        // header: @readname~chrom~pos~side\n
+        const char* h = line[0];
+        ssize_t e = len[0];
+        while (e > 0 && (h[e - 1] == '\n' || h[e - 1] == '\r')) --e;
+        const char* p3 = nullptr; const char* p2 = nullptr; const char* p1 = nullptr;
+        for (ssize_t i = e - 1; i >= 0; --i) {
+            if (h[i] != '~') continue;
+            if (!p3) p3 = h + i; else if (!p2) p2 = h + i; else { p1 = h + i; break; }
+        }
+        if (p1) {
+            chrom.assign(p1 + 1, (size_t)(p2 - p1 - 1));
+            const long pos = std::strtol(p2 + 1, nullptr, 10);
+            if (last_tid < 0 || chrom != sam_hdr_tid2name(hdr, last_tid))
+                last_tid = sam_hdr_name2tid(hdr, chrom.c_str());
+            if (last_tid >= 0 && last_tid < nref) {
+                const auto& v = keep[last_tid];
+                pass = std::binary_search(v.begin(), v.end(), (hts_pos_t)pos);
+            }
+        }
+        if (pass) {
+            for (int k = 0; k < 4; ++k) std::fwrite(line[k], 1, (size_t)len[k], out);
+            ++n_out;
+        }
+    }
+    for (int k = 0; k < 4; ++k) free(line[k]);
+    std::fclose(in);
+    const bool ok = (std::fclose(out) == 0);
+    if (!ok) { ::unlink(tmpl); return std::string(); }
+    std::fprintf(stderr, "[realign-min-clip] min=%d kept %ld of %ld clip FASTQ records (%.1f%%)\n",
+                 min_n, n_out, n_in, n_in ? 100.0 * n_out / n_in : 0.0);
+    return std::string(tmpl);
 }
 
 }  // namespace
@@ -564,7 +731,13 @@ int main(int argc, char** argv) {
         {"td-sites",required_argument,0,50},{"td-extnd",required_argument,0,51},
         {"td-clip-fastq",required_argument,0,52},{"td-disc-fa",required_argument,0,53},
         {"td-disc-pos",required_argument,0,54},{"td-manifest",required_argument,0,55},
+        {"td-near-clip",required_argument,0,56},
         {"mosaic-polya",no_argument,0,60},{"clip-polya-filter",no_argument,0,61},
+        {"realign-min-clip",required_argument,0,62},
+        // 70+: 63 is '?', which getopt_long returns for an unknown option
+        {"l1-rmsk",required_argument,0,70},{"alu-rmsk",required_argument,0,71},{"sva-rmsk",required_argument,0,72},
+        {"l1-rmsk-extnd",required_argument,0,73},{"alu-rmsk-extnd",required_argument,0,74},
+        {"sva-rmsk-extnd",required_argument,0,75},
         {"help",no_argument,0,'h'},{0,0,0,0}
     };
     int c;
@@ -596,7 +769,12 @@ int main(int argc, char** argv) {
             case 50: o.td_sites = optarg; break; case 51: o.td_extnd = atol(optarg); break;
             case 52: o.td_clip_fastq = optarg; break; case 53: o.td_disc_fa = optarg; break;
             case 54: o.td_disc_pos_out = optarg; break; case 55: o.td_manifest = optarg; break;
+            case 56: o.td_near_clip = atol(optarg); break;
             case 60: o.mosaic_polya = true; break; case 61: o.clip_polya_filter = true; break;
+            case 62: o.realign_min_clip = atoi(optarg); break;
+            case 70: o.l1_rmsk = optarg; break; case 71: o.alu_rmsk = optarg; break;
+            case 72: o.sva_rmsk = optarg; break;
+            case 73: case 74: case 75: o.rmsk_extnd[c - 73] = atol(optarg); break;
             case 'h': usage(stdout); return 0; default: usage(stderr); return 2;
         }
     }
@@ -653,6 +831,8 @@ int main(int argc, char** argv) {
             E.out_clip_fastq = opt_field(f3);
             E.out_disc_fa = opt_field(f4);
             E.out_disc_pos = opt_field(f5);
+            // --td-near-clip applies to every entry, as it does to a --td-sites gather.
+            E.near_clip = o.td_near_clip;
             if (E.out_clip_fastq.empty() && E.out_disc_fa.empty() && E.out_disc_pos.empty()) {
                 std::fprintf(stderr, "error: td manifest %s line %d (%s): every output is '-'\n",
                              o.td_manifest.c_str(), lineno, E.tag.c_str());
@@ -678,6 +858,7 @@ int main(int argc, char** argv) {
         J.sites_file = o.td_sites; J.extnd = o.td_extnd;
         J.out_clip_fastq = o.td_clip_fastq; J.out_disc_fa = o.td_disc_fa;
         J.out_disc_pos = o.td_disc_pos_out; J.threads = o.threads;
+        J.near_clip = o.td_near_clip;
         if (!xtea::td::run_td_gather(o.bams, o.reference, J)) {
             std::fprintf(stderr, "error: td gather failed\n"); return 1;
         }
@@ -793,11 +974,26 @@ int main(int argc, char** argv) {
     // read-only across tile threads) for mate_in_rep_clip_cnt.
     regidx_t* rep_idx[3] = {nullptr, nullptr, nullptr};
     const std::string* bed_paths[3] = {&o.l1_bed, &o.alu_bed, &o.sva_bed};
+    const std::string* rmsk_paths[3] = {&o.l1_rmsk, &o.alu_rmsk, &o.sva_rmsk};
     for (int f = 0; f < 3; ++f) {
-        if (bed_paths[f]->empty()) continue;
-        rep_idx[f] = regidx_init(bed_paths[f]->c_str(), regidx_parse_bed, nullptr, 0, nullptr);
-        if (!rep_idx[f]) { std::fprintf(stderr, "error: failed to load repeat BED %s\n", bed_paths[f]->c_str()); return 2; }
-        if (!regidx_prebuild(rep_idx[f])) { std::fprintf(stderr, "error: failed to index repeat BED %s\n", bed_paths[f]->c_str()); return 2; }
+        if (!bed_paths[f]->empty() && !rmsk_paths[f]->empty()) {
+            std::fprintf(stderr, "error: give a family's repeat annotation as --*-bed or --*-rmsk, not both\n");
+            return 2;
+        }
+        if (!rmsk_paths[f]->empty()) {
+            rep_idx[f] = regidx_from_rmsk_out(*rmsk_paths[f], o.rmsk_extnd[f]);
+            if (!rep_idx[f]) { std::fprintf(stderr, "error: failed to load RepeatMasker .out %s\n", rmsk_paths[f]->c_str()); return 2; }
+        } else if (!bed_paths[f]->empty()) {
+            rep_idx[f] = regidx_init(bed_paths[f]->c_str(), regidx_parse_bed, nullptr, 0, nullptr);
+            if (!rep_idx[f]) { std::fprintf(stderr, "error: failed to load repeat BED %s\n", bed_paths[f]->c_str()); return 2; }
+        } else {
+            continue;
+        }
+        if (!regidx_prebuild(rep_idx[f])) {
+            const std::string& src = rmsk_paths[f]->empty() ? *bed_paths[f] : *rmsk_paths[f];
+            std::fprintf(stderr, "error: failed to index repeat annotation %s\n", src.c_str());
+            return 2;
+        }
     }
 
     const int nthreads = std::min<int>(o.threads, (int)std::max<size_t>(1, tiles.size()));
@@ -875,7 +1071,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Stage 2: realign the streamed clip FASTQ vs the family consensi (concurrent bwa) ----
+    // ---- Stage 2: realign the streamed clip FASTQ vs the family consensi (one bwa per family) ----
     if (!o.realign_out.empty()) {
         std::vector<std::pair<std::string, std::string>> fams;
         if (!o.l1_cns.empty()) fams.emplace_back("LINE1", o.l1_cns);
@@ -885,8 +1081,15 @@ int main(int argc, char** argv) {
         // realign an explicit FASTQ if given (e.g. a mate FASTQ), else the scanned clip FASTQ.
         std::string rfq = o.realign_fastq_in.empty() ? fastq_path : o.realign_fastq_in;
         if (rfq.empty()) { std::fprintf(stderr, "error: no FASTQ produced for realign\n"); return 1; }
+        std::string filtered_fq;
+        if (o.realign_min_clip > 1 && o.realign_fastq_in.empty()) {
+            filtered_fq = filter_fastq_by_site_count(rfq, results, hdr0.get(), o.realign_min_clip);
+            if (filtered_fq.empty()) { std::fprintf(stderr, "error: cannot filter %s\n", rfq.c_str()); return 1; }
+            rfq = filtered_fq;
+        }
         xtea::realign_sites_file(rfq, fams, o.bwa, o.bwa_threads, o.realign_out, &matein_merged,
                                  o.clip_realign_sam, o.mosaic_polya);
+        if (!filtered_fq.empty()) ::unlink(filtered_fq.c_str());
     }
     for (int f = 0; f < 3; ++f) if (rep_idx[f]) regidx_destroy(rep_idx[f]);
     if (fastq_is_temp) ::unlink(fastq_path.c_str());
