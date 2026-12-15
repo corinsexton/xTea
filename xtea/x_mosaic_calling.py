@@ -91,8 +91,7 @@ class MosaicCaller(XPostFilter):
                         continue
                 elif s_rep_supt_type == self._one_half_side:  ##one and half side
                     # check whether fall in repetitive region of the same type
-                    if b_in_rep == True:
-                        continue
+                    # no in-repeat veto for L1 one_half calls (P3, 2026-12-14): 0 FP in HapMapMix 100x.
                     if xtprt_filter.is_polyA_dominant_two_side(rcd) is True:
                         continue
                 elif s_rep_supt_type == self._one_side:###one side
