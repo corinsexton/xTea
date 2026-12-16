@@ -196,3 +196,9 @@ def test_mosaic_step_passes_the_germline_hc_list_for_the_ceiling(tmp_path):
     raw list (see above)."""
     argv = _argv(_ctx(tmp_path, mosaic=True), "postF_mosaic")
     assert argv[argv.index("--germline-hc") + 1] == run_xtea.hc_pf_path(str(tmp_path))
+
+
+def test_postF_mosaic_gets_the_bam_list_and_reference(tmp_path):
+    # the Alu clip-quality check re-reads the sample's BAM(s)
+    argv = _argv(_ctx(tmp_path, mosaic=True), "postF_mosaic")
+    assert "-b" in argv and "--ref" in argv

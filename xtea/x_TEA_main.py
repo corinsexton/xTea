@@ -800,7 +800,7 @@ if __name__ == '__main__':
             step_gate.wait_go()
             xpf_mosic = MosaicCaller(s_working_folder, n_jobs)
             xpf_mosic.run_call_mosaic(sf_xtea_rslt, sf_rmsk, i_min_copy_len, i_rep_type, sf_black_list, sf_new_out,
-                                      options.germline_hc)
+                                      options.germline_hc, options.bam, options.ref)
         else:
             xbasic=X_BasicInfo(s_working_folder)
             f_cov, f_ave_cov=xbasic.load_get_cov()
