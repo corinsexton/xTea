@@ -36,6 +36,7 @@ def _row_fields(chrm, lclip_pos, rclip_pos, tprt, ev=None):
     f[0], f[2], f[3] = chrm, str(lclip_pos), str(rclip_pos)
     f[4] = str(ev.get("tsd", -1))
     f[9] = str(ev.get("polya", 0))
+    f[7] = str(ev.get("disc", 0))
     for i in range(19, 23):
         f[i] = "10:20" if i - 19 < ev.get("cls", 0) else "-1:-1"
     f[32] = ev.get("subtype", "two_side_tprt_both" if tprt else "one_end_consistent")
@@ -474,3 +475,31 @@ def test_missing_companion_is_not_an_error(tmp_path):
     alu = _hc_pf(tmp_path, "alu.txt", [("chr1", 1010, 1020, True)])
     assign_and_filter({"L1": l1, "Alu": alu})     # no .high_confident anywhere
     assert not os.path.exists(alu + ".high_confident")
+
+
+def test_alu_in_sva_tie_goes_to_alu_by_disc(tmp_path):
+    # Alu reads align to the Alu copy at the 3' end of several SVA.fa records, so a real
+    # Alu insertion also scores 6/6 in the SVA pass (HapMap chr1:34998624, chr16:83632755).
+    # On a full tie the Alu call wins when its discordant support is >= 1.2x the SVA call's.
+    ev = {"cls": 4, "polya": 5, "tsd": 10}
+    sva = _hc_pf(tmp_path, "sva.txt", [("chr1", 1000, 1010, True, dict(ev, disc=21))])
+    alu = _hc_pf(tmp_path, "alu.txt", [("chr1", 1000, 1010, True, dict(ev, disc=39))])
+    table = LocusTable()
+    loci = table.assign_type({"SVA": sva, "Alu": alu})
+    assert [l.type for l in loci] == ["Alu"] and table.conflicts[0].rule == "tie_alu_disc"
+    # a true SVA: far more disc reads in the SVA pass -> SVA keeps the site
+    sva2 = _hc_pf(tmp_path, "sva2.txt", [("chr1", 1000, 1010, True, dict(ev, disc=100))])
+    alu2 = _hc_pf(tmp_path, "alu2.txt", [("chr1", 1000, 1010, True, dict(ev, disc=30))])
+    assert [l.type for l in LocusTable().assign_type({"SVA": sva2, "Alu": alu2})] == ["SVA"]
+    # near the cutoff (HG002 chr5:142000088 is a real SVA at 0.91; 1.0 and 1.14 also stay SVA)
+    for i, a_disc in enumerate((20, 22, 24)):
+        s_ = _hc_pf(tmp_path, f"s_near{i}.txt", [("chr1", 1000, 1010, True, dict(ev, disc=22 if a_disc != 24 else 21))])
+        a_ = _hc_pf(tmp_path, f"a_near{i}.txt", [("chr1", 1000, 1010, True, dict(ev, disc=a_disc))])
+        assert [l.type for l in LocusTable().assign_type({"SVA": s_, "Alu": a_})] == ["SVA"]
+    # exactly at the cutoff: 1.2x goes to Alu
+    s_ = _hc_pf(tmp_path, "s_cut.txt", [("chr1", 1000, 1010, True, dict(ev, disc=20))])
+    a_ = _hc_pf(tmp_path, "a_cut.txt", [("chr1", 1000, 1010, True, dict(ev, disc=24))])
+    assert [l.type for l in LocusTable().assign_type({"SVA": s_, "Alu": a_})] == ["Alu"]
+    # a score gap still decides first
+    alu3 = _hc_pf(tmp_path, "alu3.txt", [("chr1", 1000, 1010, True, dict(ev, cls=3, disc=90))])
+    assert [l.type for l in LocusTable().assign_type({"SVA": sva, "Alu": alu3})] == ["SVA"]

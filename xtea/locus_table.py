@@ -61,6 +61,7 @@ _PRIORITY_RANK = {t: i for i, t in enumerate(TYPE_PRIORITY)}  # lower = higher p
 COL_TSD = 4                       # TSD length, <= 0 when none
 COLS_POLYA = (9, 10)              # left / right poly-A clip reads
 COLS_CNS_CLUSTERS = (19, 20, 21, 22)  # clip/disc cluster ranges on the consensus, "-1:-1" = none
+COLS_DISC = (7, 8)                # left / right discordant reads on the consensus
 COL_SUBTYPE = 32                  # e.g. two_side_tprt_both, orphan_or_sibling_transduction
 ORPHAN = "orphan_or_sibling_transduction"
 
@@ -122,7 +123,7 @@ class Locus:
     call later beats this one), so nothing that lost is lost track of.
     """
     __slots__ = ("chrm", "pos", "type", "tprt", "line", "idx",
-                 "evidence", "score", "orphan", "beaten")
+                 "evidence", "score", "orphan", "disc", "beaten")
 
     def __init__(self, chrm, pos, type_, tprt, line, idx=-1):
         self.chrm = chrm
@@ -135,11 +136,39 @@ class Locus:
         self.evidence = evidence_components(fields)
         self.score = sum(self.evidence)
         self.orphan = is_orphan(fields)
+        self.disc = sum(_int(fields, i) for i in COLS_DISC)
         self.beaten = []
 
     def rank_key(self):
         """Higher key wins: score, then non-orphan, then family priority."""
         return (self.score, not self.orphan, -_PRIORITY_RANK.get(self.type, len(TYPE_PRIORITY)))
+
+
+# Alu wins an Alu/SVA full tie only when its disc reads are >= this x the SVA pass's.
+# HapMap: true SVAs 0.03-0.75, misfamilied Alus 1.41-3.22; HG002/HG005 germline SVAs up to 0.91.
+# 1.2 sits mid-gap rather than next to the real SVAs (2026-12-15).
+ALU_SVA_DISC_RATIO = 1.2
+
+
+def _alu_in_sva_tie(a, b):
+    """Alu-vs-SVA tie-break (2026-12-15). Several SVA.fa records (SVA_S1, s6, s15, s24,
+    s73, S1_v1) end in a full Alu copy, so reads from a real Alu insertion align to the
+    SVA consensus and the SVA pass scores the same 6/6 as the Alu pass; TYPE_PRIORITY
+    then hands the site to SVA. On an otherwise full tie, Alu wins when its discordant
+    support is at least ALU_SVA_DISC_RATIO x the SVA pass's.
+    Returns True if a should beat b by this rule, False if b should, None if n/a
+    (no Alu disc reads, or not a full Alu/SVA tie)."""
+    if a.score != b.score or a.orphan != b.orphan or {a.type, b.type} != {"Alu", "SVA"}:
+        return None
+    alu, sva = (a, b) if a.type == "Alu" else (b, a)
+    if alu.disc == 0:            # no read counts (e.g. a test fixture): keep the priority rule
+        return None
+    return (a is alu) if alu.disc >= ALU_SVA_DISC_RATIO * sva.disc else (a is sva)
+
+
+def _beats(a, b):
+    r = _alu_in_sva_tie(a, b)
+    return a.rank_key() > b.rank_key() if r is None else r
 
 
 def call_position(fields):
@@ -281,7 +310,7 @@ class LocusTable:
         bucket = self._by_chrm.setdefault(locus.chrm, [])
         for i, placed in enumerate(bucket):
             if abs(placed.pos - locus.pos) <= self.window:
-                if locus.rank_key() > placed.rank_key():
+                if _beats(locus, placed):
                     winner, loser = locus, placed
                     bucket[i] = locus
                 else:
@@ -311,6 +340,8 @@ def _deciding_rule(winner, loser):
         return "score"
     if winner.orphan != loser.orphan:
         return "tie_non_orphan"
+    if _alu_in_sva_tie(winner, loser) is not None:
+        return "tie_alu_disc"
     return "tie_priority"
 
 

@@ -32,9 +32,13 @@ class MosaicCaller(XPostFilter):
     # def call_mosaic_high_coverage_output(self, sf_in):
 
     def run_call_mosaic(self, sf_xtea_rslt, sf_rmsk, i_min_copy_len, i_rep_type, sf_black_list, sf_new_out,
-                        sf_germline_hc=None):
+                        sf_germline_hc=None, sf_bam_list=None, sf_ref=None):
         """sf_germline_hc: the same family's postF_hc list (germline high-confidence calls). When
-        given, disc_upper is per-sample (per_sample_disc_upper); otherwise the fixed fallback."""
+        given, disc_upper is per-sample (per_sample_disc_upper); otherwise the fixed fallback.
+        sf_bam_list (+ sf_ref for CRAM): enables the Alu clip-quality check; skipped without it."""
+        self.l_bam_paths = self.load_bam_paths(sf_bam_list)
+        self.sf_ref = sf_ref
+        self.sf_germline_hc = sf_germline_hc
         f_disc_upper, s_src = self.per_sample_disc_upper(sf_germline_hc)
         sys.stdout.write("[mosaic] disc_upper (AF_PE ceiling) = {0:.3f} ({1})\n".format(f_disc_upper, s_src))
         bounds = (self.MOSAIC_AF_BOUNDS[0], self.MOSAIC_AF_BOUNDS[1], f_disc_upper)
@@ -91,8 +95,7 @@ class MosaicCaller(XPostFilter):
                         continue
                 elif s_rep_supt_type == self._one_half_side:  ##one and half side
                     # check whether fall in repetitive region of the same type
-                    if b_in_rep == True:
-                        continue
+                    # no in-repeat veto for L1 one_half calls (P3, 2026-12-14): 0 FP in HapMapMix 100x.
                     if xtprt_filter.is_polyA_dominant_two_side(rcd) is True:
                         continue
                 elif s_rep_supt_type == self._one_side:###one side
@@ -110,6 +113,13 @@ class MosaicCaller(XPostFilter):
 ####
     def call_mosaic_Alu_from_bulk(self, l_old_rcd, xtea_parser, xtprt_filter,
                                   af_filter, xannotation, m_cutoff, sf_new_out):
+        import pysam
+        l_bams = [pysam.AlignmentFile(sf, reference_filename=getattr(self, "sf_ref", None))
+                  for sf in getattr(self, "l_bam_paths", [])]
+        f_min_bq = None
+        if l_bams:
+            f_min_bq, s_src = self.per_sample_min_clip_bq(l_bams, getattr(self, "sf_germline_hc", None))
+            sys.stdout.write("[mosaic] Alu min clip BQ = {0:.1f} ({1})\n".format(f_min_bq, s_src))
         with open(sf_new_out, "w") as fout_new:
             for rcd in l_old_rcd:
                 # one_side_coverage_conflict rule withdrawn here too -- see
@@ -124,6 +134,12 @@ class MosaicCaller(XPostFilter):
                     continue
                 if af_filter.is_qualified_mosaic_rcd(rcd[-1], m_cutoff) == False:
                     continue
+                if self.is_weak_mosaic_alu(rcd[-1]):
+                    continue
+                if l_bams:
+                    n_cq, f_bq, f_sa = self.clip_quality_features(l_bams, ins_chrm, int(ins_pos))
+                    if self.is_low_quality_clip_alu(n_cq, f_bq, f_sa, f_min_bq):
+                        continue
                 if s_rep_supt_type is self._two_side:  ####two sides
                     if xtprt_filter.is_polyA_dominant_two_side(rcd) == True:
                         continue
@@ -144,6 +160,168 @@ class MosaicCaller(XPostFilter):
                 # annotation to field 50, where x_gvcf reads the genotype (master had the
                 # same bug).
                 fout_new.write(rcd[-1].rstrip() + "\n")
+
+    # Mosaic Alu evidence floor (2026-12-15). Tuned on Zofia's HapMap-mixture calls, chr2-22,X,
+    # four centers; mean Alu F1 .511 -> .584, chr1 held out. Short insertions (<=150 bp of Alu
+    # sequence) and sites with <=2 consensus-aligned clipped reads were mostly false positives.
+    MOSAIC_ALU_MIN_LEN = 150
+    MOSAIC_ALU_MIN_CLIP = 2
+
+    @classmethod
+    def is_weak_mosaic_alu(cls, s_line):
+        """True when a mosaic Alu row (postF format) has SVLEN (field 47) <= MOSAIC_ALU_MIN_LEN
+        or LCLIP+RCLIP (fields 5, 6) <= MOSAIC_ALU_MIN_CLIP. Unparsable rows are kept."""
+        l_fields = s_line.rstrip("\n").split("\t")
+        try:
+            i_len = abs(int(l_fields[47]))
+            n_clip = int(l_fields[5]) + int(l_fields[6])
+        except (IndexError, ValueError):
+            return False
+        return i_len <= cls.MOSAIC_ALU_MIN_LEN or n_clip <= cls.MOSAIC_ALU_MIN_CLIP
+
+    # Mosaic Alu clip-quality check (2026-12-15). Most mosaic Alu false positives in the
+    # HapMap mixture had no Alu in any cell line's HiFi reads: their clipped reads were
+    # low-quality 3' read tails (median tail base quality ~17 vs ~28 at real insertions), and
+    # few of them had a supplementary alignment (SA tag ~15% vs ~85%). Real insertions have
+    # high-quality clipped tails that bwa can also place on the inserted Alu elsewhere.
+    # Tuned on Zofia's v2.0.2 calls, chr2-22,X, four centers, on top of the length/clip floor:
+    # a median tail BQ < 18 removed 445 FPs (424 -> 68 HiFi-negative FPs at WashU) for 51 TPs;
+    # mean Alu F1 .584 -> .598. An SA-fraction rule added nothing on top, so it is off.
+    MOSAIC_ALU_CLIP_WIN = 30      # clip position within this many bp of the breakpoint
+    MOSAIC_ALU_CLIP_MIN_LEN = 20  # only soft clips at least this long
+    MOSAIC_ALU_MIN_CLIP_BQ = 18.0
+    MOSAIC_ALU_MIN_SA_FRAC = 0.0  # 0 disables the SA rule
+    # Per-sample cutoff: quality scales differ by platform (binning, chemistry), so the cutoff is
+    # MOSAIC_ALU_CLIP_BQ_K x the median clipped-tail BQ at the sample's own germline het calls
+    # (18 / ~28 at all four HapMap-mixture centers). The fixed MOSAIC_ALU_MIN_CLIP_BQ is the
+    # fallback when fewer than MOSAIC_MIN_GERMLINE_CLIPQ germline sites have clipped reads.
+    MOSAIC_ALU_CLIP_BQ_K = 0.64
+    MOSAIC_MIN_GERMLINE_CLIPQ = 20
+    MOSAIC_MAX_GERMLINE_CLIPQ = 300  # germline sites sampled (evenly through the list)
+
+    @classmethod
+    def germline_het_sites(cls, sf_hc):
+        """(chrom, pos) of the germline het calls in a postF_hc list, by the same test as
+        germline_het_afpe. [] if unreadable."""
+        out = []
+        try:
+            with open(sf_hc) as fin:
+                for ln in fin:
+                    f = ln.split()
+                    if len(f) <= 40:
+                        continue
+                    try:
+                        clip, fmap, disc, conc = (float(f[i]) for i in (35, 36, 39, 40))
+                        i_pos = int(f[1])
+                    except ValueError:
+                        continue
+                    if clip + fmap <= 0 or disc + conc <= 0:
+                        continue
+                    sr, pe = clip / (clip + fmap), disc / (disc + conc)
+                    if sr >= cls.MOSAIC_GERMLINE_AF_MIN and cls.MOSAIC_GERMLINE_AF_MIN <= pe < cls.MOSAIC_GERMLINE_HOM_PE:
+                        out.append((f[0], i_pos))
+        except (OSError, TypeError):
+            return []
+        return out
+
+    @classmethod
+    def germline_clip_bq_median(cls, l_bam_handles, sf_hc):
+        """(median, n): median clipped-tail BQ over up to MOSAIC_MAX_GERMLINE_CLIPQ of the
+        sample's germline het sites with clipped reads; median is None when there is no hc
+        list or BAM, or fewer than MOSAIC_MIN_GERMLINE_CLIPQ such sites."""
+        if sf_hc in (None, "", "null", "NULL") or not l_bam_handles:
+            return None, 0
+        l_sites = cls.germline_het_sites(sf_hc)
+        n_max = cls.MOSAIC_MAX_GERMLINE_CLIPQ
+        if len(l_sites) > n_max:
+            step = len(l_sites) / float(n_max)
+            l_sites = [l_sites[int(i * step)] for i in range(n_max)]
+        l_bq = []
+        for s_chrm, i_pos in l_sites:
+            n, f_bq, _ = cls.clip_quality_features(l_bam_handles, s_chrm, i_pos)
+            if n > 0 and f_bq is not None:
+                l_bq.append(f_bq)
+        n = len(l_bq)
+        if n < cls.MOSAIC_MIN_GERMLINE_CLIPQ:
+            return None, n
+        l_bq.sort()
+        return (l_bq[n // 2] if n % 2 else 0.5 * (l_bq[n // 2 - 1] + l_bq[n // 2])), n
+
+    @classmethod
+    def per_sample_min_clip_bq(cls, l_bam_handles, sf_hc):
+        """(cutoff, description): MOSAIC_ALU_CLIP_BQ_K x the median clipped-tail BQ over the
+        sample's germline het sites, or the fixed MOSAIC_ALU_MIN_CLIP_BQ fallback."""
+        fixed = cls.MOSAIC_ALU_MIN_CLIP_BQ
+        if sf_hc in (None, "", "null", "NULL") or not l_bam_handles:
+            return fixed, "fixed fallback: no germline hc list or BAM"
+        med, n = cls.germline_clip_bq_median(l_bam_handles, sf_hc)
+        if med is None:
+            return fixed, "fixed fallback: {0} germline het sites with clipped reads (< {1})".format(
+                n, cls.MOSAIC_MIN_GERMLINE_CLIPQ)
+        return cls.MOSAIC_ALU_CLIP_BQ_K * med, "per-sample: {0} x median clip BQ {1:.1f} of {2} germline het sites".format(
+            cls.MOSAIC_ALU_CLIP_BQ_K, med, n)
+
+    @classmethod
+    def load_bam_paths(cls, sf_bam_list):
+        l_bams = []
+        if not sf_bam_list:
+            return l_bams
+        with open(sf_bam_list) as fin:
+            for line in fin:
+                l_f = line.split()
+                if l_f:
+                    l_bams.append(l_f[0])
+        return l_bams
+
+    @classmethod
+    def clip_quality_features(cls, l_bam_handles, s_chrm, i_pos):
+        """Over primary, non-duplicate reads whose soft clip (>= MOSAIC_ALU_CLIP_MIN_LEN bp)
+        starts within MOSAIC_ALU_CLIP_WIN bp of i_pos: (n_clip, median of each clipped
+        tail's mean base quality, fraction with an SA tag). (0, None, None) when none."""
+        i_win = cls.MOSAIC_ALU_CLIP_WIN
+        i_min = cls.MOSAIC_ALU_CLIP_MIN_LEN
+        l_bq = []
+        n_sa = 0
+        for bam in l_bam_handles:
+            try:
+                it = bam.fetch(s_chrm, max(0, i_pos - i_win - 1), i_pos + i_win + 1)
+            except ValueError:
+                continue
+            for a in it:
+                if a.is_unmapped or a.is_secondary or a.is_supplementary or a.is_duplicate \
+                        or a.is_qcfail:
+                    continue
+                l_cig = a.cigartuples
+                q = a.query_qualities
+                if not l_cig or q is None:
+                    continue
+                for b_left in (True, False):
+                    op, n = l_cig[0] if b_left else l_cig[-1]
+                    if op != 4 or n < i_min:
+                        continue
+                    at = a.reference_start if b_left else a.reference_end
+                    if abs(at - i_pos) > i_win:
+                        continue
+                    tail = q[:n] if b_left else q[len(q) - n:]
+                    l_bq.append(sum(tail) / float(n))
+                    if a.has_tag("SA"):
+                        n_sa += 1
+        if not l_bq:
+            return 0, None, None
+        l_bq.sort()
+        m = len(l_bq) // 2
+        f_med = l_bq[m] if len(l_bq) % 2 else (l_bq[m - 1] + l_bq[m]) / 2.0
+        return len(l_bq), f_med, n_sa / float(len(l_bq))
+
+    @classmethod
+    def is_low_quality_clip_alu(cls, n_clip, f_bq, f_sa, f_min_bq=None):
+        """True when the clipped reads look like low-quality read ends. No clips -> keep.
+        f_min_bq: the cutoff (per_sample_min_clip_bq); default MOSAIC_ALU_MIN_CLIP_BQ."""
+        if n_clip == 0 or f_bq is None:
+            return False
+        if f_bq < (cls.MOSAIC_ALU_MIN_CLIP_BQ if f_min_bq is None else f_min_bq):
+            return True
+        return f_sa < cls.MOSAIC_ALU_MIN_SA_FRAC
 
 ####
     def call_mosaic_SVA_from_bulk(self, l_old_rcd, xtea_parser, xtprt_filter,

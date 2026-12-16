@@ -255,7 +255,10 @@ class XPostFilter():
                     if b_in_low_div_rep == True and b_within_copy==True:#
                         if xtprt_filter.is_two_side_tprt_both_and_both_consistent(rcd) == False:
                             continue
-                    if xtprt_filter.is_polyA_dominant_td(rcd) == True or af_filter.is_qualified_td(rcd)==False:
+                    # The AF_PE floor is germline-tuned (a germline TD sits near 0.5); a mosaic one is by
+                    # definition below it, so it is skipped for somatic / mosaic runs (P1, 2026-12-14).
+                    if xtprt_filter.is_polyA_dominant_td(rcd) == True or \
+                            (b_tumor == False and af_filter.is_qualified_td(rcd) == False):
                         continue
                     if ((ins_chrm in m_td_new ) and (ins_pos in m_td_new[ins_chrm])):
                         if (s_rep_supt_type is not self._one_side) or (b_tumor == True):

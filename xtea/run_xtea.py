@@ -977,9 +977,10 @@ def build_type_steps(t, cfg, paths, dirs, opt,
             "--case_control", "--somatic_hc", "-p", dirs["tmp_cns"], "-i", hc_pf,
             "--input2", cc_raw_out, "-n", nc,
             "--fflank", fflank, "--flklen", str(opt.flklen), "-o", cc_hc_out]))
-    # 8b. mosaic post-filter (MOSAIC_PLAN M.2, --mosaic only). One step, not two: unlike
-    # case-control this re-reads no BAM -- MosaicCaller filters the already-loaded candidate
-    # records and a precomputed repeat interval tree, so it does not scale with coverage.
+    # 8b. mosaic post-filter (MOSAIC_PLAN M.2, --mosaic only). One step, not two: MosaicCaller
+    # filters the already-loaded candidate records against a precomputed repeat interval tree.
+    # The BAM is re-read only for the Alu clip-quality check, one small fetch per Alu candidate
+    # that survives the other gates.
     #
     # It filters pf_out (postF_all, the RAW list) and NOT hc_pf, for exactly the reason
     # case_control step (a) does: hc_pf has already been through the blacklist and the
@@ -993,7 +994,8 @@ def build_type_steps(t, cfg, paths, dirs, opt,
         steps.append(("postF_mosaic", [
             "--postF", "--postFmosaic", "--rtype", rtype, "-p", dirs["tmp_cns"], "-n", nc,
             "-i", pf_out, "-a", paths["annotation1"],
-            "--blacklist", cfg["blacklist"], "--germline-hc", hc_pf, "-o", mosaic_out]))
+            "--blacklist", cfg["blacklist"], "--germline-hc", hc_pf, "-b", bam_list, "--ref", ref,
+            "-o", mosaic_out]))
     # 9. gene annotation
     steps.append(("gene", [
         "--gene", "-a", cfg["gene_gff3"], "-i", hc_pf, "-n", nc,
