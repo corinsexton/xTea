@@ -461,3 +461,56 @@ def test_rtype_codes_round_trip():
     assert lt.TYPE_TO_RTYPE == {"L1": 1, "Alu": 2, "SVA": 4}
     assert lt.RTYPE_TO_TYPE == {1: "L1", 2: "Alu", 4: "SVA"}
     assert lt.MERGE_WINDOW == 50 and lt.TYPE_PRIORITY == ("L1", "SVA", "Alu")
+
+
+# ---- Alu/SVA full-tie tie-break (_alu_in_sva_tie), cases tests/test_locus_table.py leaves out ----
+
+def _disc_locus(type_, pos, disc_l, disc_r, **kw):
+    """A Locus with discordant counts in columns 7/8 (Locus.disc is their sum)."""
+    f = _fields("chr1", pos, pos + 10, **kw)
+    f[7], f[8] = str(disc_l), str(disc_r)
+    line = "\t".join(f)
+    return Locus("chr1", pos, type_, TPRT in line, line, -1)
+
+
+def test_alu_sva_tie_alu_placed_first_keeps_site_by_disc():
+    """Alu loaded first: disc 12+12 = 24 vs SVA 20 (24 >= 1.2 x 20) -> the placed Alu stays,
+    rule tie_alu_disc; with SVA disc 21 (24 < 25.2) SVA replaces it under the same rule."""
+    t = LocusTable()
+    alu, sva = _disc_locus("Alu", 1000, 12, 12, cls=2), _disc_locus("SVA", 1010, 10, 10, cls=2)
+    assert t.assign_rows({"Alu": [alu], "SVA": [sva]}) == [alu]
+    assert (t.conflicts[0].winner_type, t.conflicts[0].rule) == ("Alu", "tie_alu_disc")
+    t = LocusTable()
+    alu, sva = _disc_locus("Alu", 1000, 12, 12, cls=2), _disc_locus("SVA", 1010, 11, 10, cls=2)
+    assert t.assign_rows({"Alu": [alu], "SVA": [sva]}) == [sva]
+    assert (t.conflicts[0].winner_type, t.conflicts[0].rule) == ("SVA", "tie_alu_disc")
+
+
+def test_alu_sva_tie_without_alu_disc_falls_back_to_priority():
+    """Alu disc 0 -> rule not applicable: SVA wins by family priority, rule tie_priority,
+    whichever is placed first."""
+    for order in (("Alu", "SVA"), ("SVA", "Alu")):
+        t = LocusTable()
+        loci = {"Alu": _disc_locus("Alu", 1000, 0, 0, cls=2), "SVA": _disc_locus("SVA", 1010, 9, 9, cls=2)}
+        out = t.assign_rows({k: [loci[k]] for k in order})
+        assert [l.type for l in out] == ["SVA"]
+        assert t.conflicts[0].rule == "tie_priority"
+
+
+def test_alu_sva_tie_rule_needs_equal_orphan_status():
+    """Same score but the SVA call is orphan: the non-orphan Alu wins on the orphan term even
+    with far fewer disc reads, rule tie_non_orphan (the disc ratio is not consulted)."""
+    alu = _disc_locus("Alu", 1000, 1, 0, polya_l=1)
+    sva = _disc_locus("SVA", 1010, 50, 50, polya_l=1, subtype=ORPHAN)
+    assert lt._alu_in_sva_tie(alu, sva) is None
+    t = LocusTable()
+    assert t.assign_rows({"SVA": [sva], "Alu": [alu]}) == [alu]
+    assert t.conflicts[0].rule == "tie_non_orphan"
+
+
+def test_alu_sva_tie_rule_only_for_alu_and_sva():
+    """L1 vs Alu at a full tie with disc reads: not this rule (None), L1 wins by priority."""
+    l1, alu = _disc_locus("L1", 1000, 5, 5, cls=1), _disc_locus("Alu", 1010, 50, 50, cls=1)
+    assert lt._alu_in_sva_tie(l1, alu) is None and lt._alu_in_sva_tie(alu, l1) is None
+    sva = _disc_locus("SVA", 1010, 5, 5, cls=1)
+    assert lt._alu_in_sva_tie(alu, sva) is True and lt._alu_in_sva_tie(sva, alu) is False
