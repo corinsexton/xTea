@@ -30,6 +30,8 @@ def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
     """
     l_order = sorted(range(len(l_windows)), key=lambda k: (l_windows[k][0], k))
     n_win = len(l_order)
+    # a bound above every position: the smallest end among no open windows
+    NO_END = sys.maxsize
     i = 0
     while i < n_win:
         span_start, span_end = l_windows[l_order[i]]
@@ -40,25 +42,35 @@ def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
             j += 1
         # windows l_order[i:j] lie inside [span_start, span_end)
         l_active = []  # [start, end, index, reads], opened in start order
+        min_end = NO_END  # smallest end among l_active
         i_next = i
+        # start of the next window to open, or no window left in this span
+        next_start = l_windows[l_order[i_next]][0] if i_next < j else NO_END
         for algnmt in samfile.fetch(chrm_in_bam, span_start, span_end):
             r_beg = algnmt.reference_start
             r_end = algnmt.reference_end
             if r_end is None or r_end <= r_beg:
                 r_end = r_beg + 1
             # positions arrive sorted: a window ending at or before r_beg is complete
-            if any(w[1] <= r_beg for w in l_active):
+            if min_end <= r_beg:
                 l_keep = []
+                min_end = NO_END
                 for w in l_active:
                     if w[1] <= r_beg:
                         yield w[2], w[3]
                     else:
                         l_keep.append(w)
+                        if w[1] < min_end:
+                            min_end = w[1]
                 l_active = l_keep
-            while i_next < j and l_windows[l_order[i_next]][0] < r_end:
+            while next_start < r_end:
                 k = l_order[i_next]
-                l_active.append([l_windows[k][0], l_windows[k][1], k, []])
+                w_end = l_windows[k][1]
+                l_active.append([next_start, w_end, k, []])
+                if w_end < min_end:
+                    min_end = w_end
                 i_next += 1
+                next_start = l_windows[l_order[i_next]][0] if i_next < j else NO_END
             for w in l_active:
                 if w[0] < r_end and r_beg < w[1]:
                     w[3].append(algnmt)
