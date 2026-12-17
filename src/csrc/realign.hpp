@@ -172,6 +172,33 @@ inline bool clip_has_polya(const std::string& seq, bool b_left, bool b_rev) {
                                              : seq.substr(n - kCkPolyaSeqMax));
 }
 
+// The clip polyA verdict of a FASTQ read, without its realignment: the value clip_has_polya
+// gives on the SAM SEQ of ANY mapped primary record bwa writes for this read, whichever strand
+// the hit is on. bwa writes SEQ as the read with each base mapped to A/C/G/T/N (case folded,
+// anything else N), reverse-complemented on a reverse hit. A reverse hit takes the window from
+// the other end of the reverse complement (take_first = b_left == b_rev), which is the reverse
+// complement of the forward window, and the four motifs are closed under reverse complement
+// (AAAAA <-> TTTTT, AATAA <-> TTATT). So the verdict is the test on the read's own window:
+// the last kCkPolyaSeqMax bases for a left clip, the first for a right clip, the whole read
+// when it is no longer than that.
+inline bool read_clip_has_polya(const char* s, size_t n, bool b_left) {
+    if (n == 0) return false;
+    std::string w;
+    const size_t m = n <= (size_t)kCkPolyaSeqMax ? n : (size_t)kCkPolyaSeqMax;
+    const char* b = (n <= (size_t)kCkPolyaSeqMax || !b_left) ? s : s + (n - m);
+    w.resize(m);
+    for (size_t i = 0; i < m; ++i) {
+        switch (b[i]) {
+            case 'A': case 'a': w[i] = 'A'; break;
+            case 'C': case 'c': w[i] = 'C'; break;
+            case 'G': case 'g': w[i] = 'G'; break;
+            case 'T': case 't': w[i] = 'T'; break;
+            default: w[i] = 'N';
+        }
+    }
+    return is_consecutive_polyA_T(w);
+}
+
 // Advance past `n` tab-delimited fields from `p` (bounded by `end`); nullptr if they run out.
 // Used to reach SAM col 10 (SEQ) from col 2 (FLAG) without splitting the whole line.
 inline const char* skip_tabs(const char* p, const char* end, int n) {
@@ -666,11 +693,20 @@ inline bool load_verdict_index(const std::string& bwa_bin, const std::string& co
 // groups[i] with the names of the reads whose sequence is record i, each name cut the way bwa
 // cuts a FASTQ name for its SAM QNAME (at the first whitespace, then a trailing /1 or /2).
 // seqs (optional): filled with each record's sequence, seqs[i] for record i.
+// ords, rec_pa (optional, together): ords[i][k] is the input ordinal (0-based position in the
+// FASTQ) of the read groups[i][k], and rec_pa[ordinal] its read_clip_has_polya verdict, the
+// side taken from the last character of its cut name (the "~L"/"~R" tag).
 inline std::string dedup_fastq_by_seq(const std::string& in_path,
                                       std::vector<std::vector<std::string>>& groups,
-                                      std::vector<std::string>* seqs = nullptr) {
+                                      std::vector<std::string>* seqs = nullptr,
+                                      std::vector<std::vector<uint64_t>>* ords = nullptr,
+                                      std::vector<uint8_t>* rec_pa = nullptr) {
     groups.clear();
     if (seqs) seqs->clear();
+    if (!rec_pa) ords = nullptr;
+    if (!ords) rec_pa = nullptr;
+    if (ords) { ords->clear(); rec_pa->clear(); }
+    uint64_t n_rec = 0;
     char tmpl[] = "/tmp/xtea_clipfq_uniq_XXXXXX";
     int fd = mkstemp(tmpl);
     if (fd < 0) return std::string();
@@ -704,12 +740,19 @@ inline std::string dedup_fastq_by_seq(const std::string& in_path,
         auto ins = index.emplace(seq, groups.size());
         if (ins.second) {
             groups.emplace_back();
+            if (ords) ords->emplace_back();
             std::fprintf(out, "@u%zu\n", ins.first->second);
             std::fwrite(line[1], 1, (size_t)len[1], out);
             std::fwrite(line[2], 1, (size_t)len[2], out);
             std::fwrite(line[3], 1, (size_t)len[3], out);
         }
         groups[ins.first->second].emplace_back(h, nl);
+        if (ords) {
+            (*ords)[ins.first->second].push_back(n_rec);
+            const bool b_left = nl >= 2 && h[nl - 1] == 'L';
+            rec_pa->push_back(read_clip_has_polya(line[1], (size_t)sl, b_left) ? 1 : 0);
+        }
+        ++n_rec;
     }
     for (int k = 0; k < 4; ++k) free(line[k]);
     std::fclose(in);
@@ -809,16 +852,21 @@ inline void realign_sites_file(const std::string& fastq_path,
     // one log per family.
     std::vector<RealignStats> stats(nf);
     std::vector<std::unordered_map<std::string, uint8_t>> mapped_by_family(nf);
-    // Align each distinct sequence once (dedup_fastq_by_seq) when only the mapped verdict is
-    // read. Not with a SAM tee (it must hold every read's own record) nor with want_polya (the
-    // polyA window depends on the read's side and on the strand of the hit bwa picks for it).
+    // Align each distinct sequence once (dedup_fastq_by_seq): only each read's mapped verdict
+    // is read. Not with a SAM tee (it must hold every read's own record). With want_polya the
+    // polyA flag of each read comes from the read itself (read_clip_has_polya: it does not
+    // depend on the strand of the hit bwa picks), computed while deduplicating.
     //
     // On that same path, each distinct sequence's verdict is first computed in process
     // (clip_verdict); only the sequences it cannot settle go to bwa.
     std::vector<std::vector<std::string>> groups;
     std::vector<std::string> seqs;
+    std::vector<std::vector<uint64_t>> ords;
+    std::vector<uint8_t> rec_pa;
     std::string uniq_fq;
-    if (sam_out_prefix.empty() && !want_polya) uniq_fq = dedup_fastq_by_seq(fastq_path, groups, &seqs);
+    if (sam_out_prefix.empty())
+        uniq_fq = want_polya ? dedup_fastq_by_seq(fastq_path, groups, &seqs, &ords, &rec_pa)
+                             : dedup_fastq_by_seq(fastq_path, groups, &seqs);
     for (int fi = 0; fi < nf; ++fi) {
         stats[fi].family = families[fi].first;
         const std::string bwa_log = out_path + "." + families[fi].first + ".bwa.log";
@@ -870,9 +918,28 @@ inline void realign_sites_file(const std::string& fastq_path,
             is_mapped[i] = 1;
         }
         std::unordered_map<std::string, uint8_t> expanded;
-        for (size_t i = 0; i < groups.size(); ++i)
-            if (is_mapped[i])
-                for (const auto& qn : groups[i]) expanded.emplace(qn, 0);
+        if (!want_polya) {
+            for (size_t i = 0; i < groups.size(); ++i)
+                if (is_mapped[i])
+                    for (const auto& qn : groups[i]) expanded.emplace(qn, 0);
+        } else {
+            // A name read twice (both mates clipped at one site and side) keeps the flag of
+            // its FIRST mapped record in input order, as bwa's SAM order gives it.
+            std::unordered_map<std::string, uint64_t> first;
+            for (size_t i = 0; i < groups.size(); ++i)
+                if (is_mapped[i])
+                    for (size_t k = 0; k < groups[i].size(); ++k) {
+                        auto ins = first.emplace(groups[i][k], ords[i][k]);
+                        if (!ins.second && ords[i][k] < ins.first->second)
+                            ins.first->second = ords[i][k];
+                    }
+            expanded.reserve(first.size());
+            for (auto it = first.begin(); it != first.end();) {
+                auto nh = first.extract(it++);
+                const uint8_t pa = rec_pa[nh.mapped()];
+                expanded.emplace(std::move(nh.key()), pa);
+            }
+        }
         mapped_by_family[fi].swap(expanded);
         stats[fi].mapped = (long)mapped_by_family[fi].size();
         if (!verdict.empty()) {
