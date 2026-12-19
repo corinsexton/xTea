@@ -54,6 +54,11 @@ constexpr int  kMinDiscMapqDefault   = 20;
 constexpr int  kClipPhredCutoff      = 15;
 constexpr long kDiscThresholdDefault = 2000;
 constexpr hts_pos_t kTileSizeDefault = 20'000'000;
+// The detection scan cuts each tile into sub-tiles of at most this size, so that a region
+// covering only a few tiles still spreads over every thread (split_tiles). Not a tuning
+// knob: any size gives the same counts; 1 Mb keeps a 40 Mb slice at 40 work items while a
+// whole genome stays near 3,200 (one index query each).
+constexpr hts_pos_t kSubTileSize = 1'000'000;
 constexpr size_t kFlushBytes = 1u << 18;  // 256 KB per-tile buffer flush
 
 struct SamFileDeleter { void operator()(samFile* p) const { if (p) sam_close(p); } };
@@ -114,7 +119,9 @@ struct Options {
 };
 
 struct Region { std::string chrom; hts_pos_t start, end; };
-struct Tile   { int tid; hts_pos_t start, end; };
+// [start, end) is what a tile owns (clip and disc positions); qstart is where its BAM query
+// starts, equal to start except for a sub-tile that begins inside a tile (split_tiles).
+struct Tile   { int tid; hts_pos_t start, end, qstart; };
 
 // Small per-read record for the opt-in --out dump (NO sequence — bounded even in dump mode).
 struct ClipRec { int tid; hts_pos_t pos; char side; int is_rev; int clen; std::string qname; };
@@ -265,11 +272,25 @@ bool regidx_prebuild(regidx_t* idx) {
 std::vector<Tile> build_tiles(sam_hdr_t* hdr, const std::optional<Region>& reg, hts_pos_t tsz) {
     std::vector<Tile> tiles;
     auto add = [&](int tid, hts_pos_t lo, hts_pos_t hi) {
-        for (hts_pos_t s = lo; s < hi; s += tsz) tiles.push_back({tid, s, std::min(hi, s + tsz)});
+        for (hts_pos_t s = lo; s < hi; s += tsz) tiles.push_back({tid, s, std::min(hi, s + tsz), s});
     };
     if (reg) { int tid = sam_hdr_name2tid(hdr, reg->chrom.c_str()); if (tid >= 0) add(tid, reg->start, reg->end); }
     else { int n = sam_hdr_nref(hdr); for (int tid = 0; tid < n; ++tid) add(tid, 0, (hts_pos_t)sam_hdr_tid2len(hdr, tid)); }
     return tiles;
+}
+
+// Cut each tile into sub-tiles of at most `sub` bp for the detection scan's thread pool, in
+// order. The counts stay those of the unsplit tiles: a right clip at cp sits on a read whose
+// alignment ends at cp, which a query starting at cp does not return, so a sub-tile that begins
+// inside a tile queries from start-1 and still counts a right clip at its own start. A tile's
+// first sub-tile queries from the tile's start as before (so a right clip exactly at a tile
+// boundary stays uncounted, as it is without the split).
+std::vector<Tile> split_tiles(const std::vector<Tile>& tiles, hts_pos_t sub) {
+    std::vector<Tile> out;
+    for (const Tile& t : tiles)
+        for (hts_pos_t s = t.start; s < t.end; s += sub)
+            out.push_back({t.tid, s, std::min(t.end, s + sub), s == t.start ? t.qstart : s - 1});
+    return out;
 }
 
 // MOSAIC_PLAN.md M.0a: master's short-clip polyA gate on the REALIGNMENT FASTQ.
@@ -332,7 +353,7 @@ void scan_tile(const Tile& tile, const Options& o, samFile* fp, hts_idx_t* idx, 
     regitr_t* rep_itr[3] = {nullptr, nullptr, nullptr};
     if (rep_any) for (int f = 0; f < 3; ++f) if (rep_idx[f]) rep_itr[f] = regitr_init(rep_idx[f]);
     const bool want_discpos = (discposf != nullptr);
-    Itr it(sam_itr_queryi(idx, tile.tid, tile.start, tile.end));
+    Itr it(sam_itr_queryi(idx, tile.tid, tile.qstart, tile.end));
     if (!it) return;
     Bam bh(bam_init1());
     while (sam_itr_next(fp, it.get(), bh.get()) >= 0) {
@@ -956,7 +977,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::vector<TileResult> results(tiles.size());
+    // Detection runs over sub-tiles, so every thread has work even when the region spans
+    // only a few tiles; the mate-gather above keeps the whole tiles.
+    const std::vector<Tile> scan_tiles = split_tiles(tiles, kSubTileSize);
+    std::vector<TileResult> results(scan_tiles.size());
 
     // Streaming clip FASTQ: to --clip-fastq if given, else a temp file when realign is requested.
     std::string fastq_path = o.clip_fastq;
@@ -996,7 +1020,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const int nthreads = std::min<int>(o.threads, (int)std::max<size_t>(1, tiles.size()));
+    const int nthreads = std::min<int>(o.threads, (int)std::max<size_t>(1, scan_tiles.size()));
     std::atomic<size_t> next{0};
     auto worker = [&]() {
         // One private handle set PER INPUT FILE. Each tile is then scanned once per
@@ -1014,9 +1038,9 @@ int main(int argc, char** argv) {
             if (!open_one(o.bams[b], o.reference, fps[b], idxs[b], hdrs[b])) return;
         for (;;) {
             size_t i = next.fetch_add(1);
-            if (i >= tiles.size()) break;
+            if (i >= scan_tiles.size()) break;
             for (size_t b = 0; b < o.bams.size(); ++b)
-                scan_tile(tiles[i], o, fps[b].get(), idxs[b].get(), hdrs[b].get(), results[i],
+                scan_tile(scan_tiles[i], o, fps[b].get(), idxs[b].get(), hdrs[b].get(), results[i],
                           fastq_ptr, discpos_ptr, rep_idx);
         }
     };

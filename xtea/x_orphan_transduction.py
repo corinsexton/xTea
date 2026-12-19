@@ -11,6 +11,7 @@ from x_polyA import *
 from x_black_list import *
 from x_post_filter import XTEARsltParser
 import global_values
+from bisect import bisect_left, bisect_right
 
 # Opt-in per-candidate phase timing for parse_td_sibling_by_site (transduction refinement,
 # 2026-07-29 handoff item 2). Off by default; set XTEA_TD_PROFILE=1 to emit one TSV line per
@@ -18,18 +19,172 @@ import global_values
 _B_TD_PROFILE = os.environ.get("XTEA_TD_PROFILE", "") == "1"
 
 
-def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
-    """Yield (index, reads) for each half-open window [start, end) in l_windows, where
-    reads are what samfile.fetch(chrm_in_bam, start, end) returns, in the same order.
+def _polya_verdict(xpolyA, s_seq):
+    """(is polyA/T, is polyA) of a clip's checked part, coded 0 none, 1 polyA, 2 polyT."""
+    b_polyAT, b_polya = xpolyA.is_consecutive_polyA_T_with_ori(s_seq)
+    if b_polyAT == True:
+        if b_polya == True:
+            return 1
+        return 2
+    return 0
 
-    Overlapping windows are merged and each merged span is fetched (decoded) once; every
-    read is then handed to each window it overlaps, by the rule the index iterator itself
-    applies: reference_start < end and end position > start, where the end position of an
-    unmapped or reference-free record is reference_start + 1. Windows are yielded once no
-    later read can reach them, so not in input order; the reads of each keep file order.
+
+def _iter_novel_sibling_evidence(samfile, chrm_in_bam, chrm, l_windows, l_positions, extnd,
+                                 m_chrm_id, xchrm, xpolyA):
+    """Yield (index, evidence) for each window [start, end) of l_windows around the site
+    l_positions[index]: the counters and lists parse_td_sibling_by_site_novel_sites takes
+    from the reads of samfile.fetch(chrm_in_bam, start, end), in that order.
+
+    Overlapping windows are merged and each merged span is fetched once, and each read is
+    decoded once into the fields no site changes: its start and end, whether it
+    counts toward depth and background low MAPQ, and, for a read passing the MAPQ and flag
+    filters, its left or right clip and its mate when it can be a discordant read. Each
+    window then counts depth by bisection on the sorted start positions and visits only the
+    clipped reads near its site and the discordant candidates inside it, in file order,
+    under the same membership rule as the index iterator (reference_start < end and end
+    position > start; an end position of reference_start + 1 for a record with none). A
+    clip's polyA verdict is computed once per read.
     """
+    i_cov_win = global_values.LOCAL_COV_WIN
+    i_bkgrnd_mapq = global_values.MAX_BKGRND_LOW_MAPQ
+    i_disc_mapq = global_values.MINIMUM_DISC_MAPQ
+    i_nearby_clip = global_values.NEARBY_CLIP
+    i_dft_is = global_values.DFT_IS
+    i_ck_polya = global_values.CK_POLYA_SEQ_MAX
+    min_pair_dist = global_values.MIN_ORPHAN_DISC_PAIR_INSERT_SIZE
+    i_offset = int(global_values.READ_LENGTH / 4)
+    m_mate_info = {}  # mate tid -> (name, is decoy, name == chrm)
+
+    def one_window(ins, start, end):
+        # depth and background low MAPQ: reads starting within i_cov_win of the site
+        lo = bisect_right(cnt_b, ins - i_cov_win)
+        hi = bisect_left(cnt_b, ins + i_cov_win, lo)
+        if start == ins - extnd and extnd >= i_cov_win:
+            # every such read lies inside the window: count by position alone
+            mid = bisect_left(cnt_b, ins - i_offset)
+            if mid < lo:
+                mid = lo
+            elif mid > hi:
+                mid = hi
+            n_total_lreads = mid - lo
+            n_total_rreads = hi - mid
+            lo2 = bisect_right(low_b, ins - i_cov_win)
+            n_bkgrnd_low_mapq = bisect_left(low_b, ins + i_cov_win, lo2) - lo2
+        else:  # a window cut at position 1, or narrower than i_cov_win
+            n_total_lreads = 0
+            n_total_rreads = 0
+            i_rstart = ins - i_offset
+            for k in range(lo, hi):
+                if cnt_e[k] > start and cnt_b[k] < end:
+                    if cnt_b[k] >= i_rstart:
+                        n_total_rreads += 1
+                    else:
+                        n_total_lreads += 1
+            lo2 = bisect_right(low_b, ins - i_cov_win)
+            hi2 = bisect_left(low_b, ins + i_cov_win, lo2)
+            n_bkgrnd_low_mapq = 0
+            for k in range(lo2, hi2):
+                if low_e[k] > start and low_b[k] < end:
+                    n_bkgrnd_low_mapq += 1
+
+        n_lclip = 0
+        n_lpolyA = 0
+        n_lpolyT = 0
+        l_lclip_pos = []
+        lo = bisect_right(lc_b, ins - i_nearby_clip)
+        hi = bisect_left(lc_b, ins + i_nearby_clip, lo)
+        for k in range(lo, hi):
+            ent = lc[k]  # [map_pos, end, read, clip length, verdict]
+            if ent[0] < end and ent[1] > start:
+                n_lclip += 1
+                v = ent[4]
+                if v is None:
+                    clipped_seq = ent[2].query_sequence[:ent[3]]
+                    s_polyA_chk = clipped_seq
+                    if len(clipped_seq) > i_ck_polya:
+                        s_polyA_chk = clipped_seq[-1 * i_ck_polya:]
+                    v = ent[4] = _polya_verdict(xpolyA, s_polyA_chk)
+                if v == 1:
+                    n_lpolyA += 1
+                elif v == 2:
+                    n_lpolyT += 1
+                l_lclip_pos.append(ent[0])
+
+        n_rclip = 0
+        n_rpolyA = 0
+        n_rpolyT = 0
+        l_rclip_pos = []
+        # a right clip's position is at or after the read's start, so at most rc_span after it
+        lo = bisect_right(rc_b, ins - i_nearby_clip - rc_span[0])
+        hi = bisect_left(rc_b, ins + i_nearby_clip, lo)
+        for k in range(lo, hi):
+            ent = rc[k]  # [clip_pos, start, end, read, clip length, verdict]
+            clip_pos = ent[0]
+            if abs(clip_pos - ins) < i_nearby_clip and ent[1] < end and ent[2] > start:
+                n_rclip += 1
+                v = ent[5]
+                if v is None:
+                    clipped_seq = ent[3].query_sequence[-1 * ent[4]:]
+                    s_polyA_chk = clipped_seq
+                    if len(clipped_seq) > i_ck_polya:
+                        s_polyA_chk = clipped_seq[:i_ck_polya]
+                    v = ent[5] = _polya_verdict(xpolyA, s_polyA_chk)
+                if v == 1:
+                    n_rpolyA += 1
+                elif v == 2:
+                    n_rpolyT += 1
+                l_rclip_pos.append(clip_pos)
+
+        m_ldisc = {}
+        m_rdisc = {}
+        n_l_rc = 0
+        n_l_nrc = 0
+        n_r_rc = 0
+        n_r_nrc = 0
+        l_local_rc_disc_pos = []
+        l_local_nrc_disc_pos = []
+        i_rstart = ins - i_offset
+        # a read starting max_span or more before the window ends at or before its start
+        lo = bisect_right(d_b, start - max_span[0])
+        hi = bisect_left(d_b, end, lo)
+        for k in range(lo, hi):
+            ent = d[k]  # (end, mate chrm, mate pos, is reverse, mate on chrm)
+            if ent[0] <= start:
+                continue
+            mate_pos = ent[2]
+            if (not ent[4]) or abs(mate_pos - ins) > min_pair_dist:
+                map_pos = d_b[k]
+                mate_chrm = ent[1]
+                if map_pos < i_rstart:
+                    if mate_chrm not in m_ldisc:
+                        m_ldisc[mate_chrm] = []
+                    m_ldisc[mate_chrm].append(mate_pos)
+                    if abs(map_pos - ins) < i_dft_is:
+                        if ent[3]:
+                            n_l_rc += 1
+                            l_local_rc_disc_pos.append(map_pos)
+                        else:
+                            n_l_nrc += 1
+                            l_local_nrc_disc_pos.append(map_pos)
+                else:
+                    if mate_chrm not in m_rdisc:
+                        m_rdisc[mate_chrm] = []
+                    m_rdisc[mate_chrm].append(mate_pos)
+                    if abs(map_pos - ins) < i_dft_is:
+                        if ent[3]:
+                            n_r_rc += 1
+                            l_local_rc_disc_pos.append(map_pos)
+                        else:
+                            n_r_nrc += 1
+                            l_local_nrc_disc_pos.append(map_pos)
+        return (m_ldisc, m_rdisc, n_l_rc, n_l_nrc, n_r_rc, n_r_nrc,
+                n_lclip, n_rclip, n_lpolyA, n_lpolyT, n_rpolyA, n_rpolyT,
+                n_total_lreads, n_total_rreads, n_bkgrnd_low_mapq,
+                l_lclip_pos, l_rclip_pos, l_local_rc_disc_pos, l_local_nrc_disc_pos)
+
     l_order = sorted(range(len(l_windows)), key=lambda k: (l_windows[k][0], k))
     n_win = len(l_order)
+    NO_POS = sys.maxsize
     i = 0
     while i < n_win:
         span_start, span_end = l_windows[l_order[i]]
@@ -38,34 +193,116 @@ def _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
             if l_windows[l_order[j]][1] > span_end:
                 span_end = l_windows[l_order[j]][1]
             j += 1
-        # windows l_order[i:j] lie inside [span_start, span_end)
-        l_active = []  # [start, end, index, reads], opened in start order
-        i_next = i
+        # windows l_order[i:j] lie inside [span_start, span_end); each is done once a read
+        # starts at or after its end, in l_order order, and the reads no later window can
+        # hold are then dropped. Lists by start position, in file order:
+        cnt_b = []  # mapped reads with a cigar: start
+        cnt_e = []  # and end
+        low_b = []  # those of MAPQ below i_bkgrnd_mapq: start
+        low_e = []  # and end
+        lc_b = []  # filtered reads with a left soft clip: start
+        lc = []
+        rc_b = []  # filtered reads with a right soft clip: start
+        rc = []
+        d_b = []  # filtered reads whose mate can make them discordant: start
+        d = []
+        max_span = [1]  # largest end - start of a read kept
+        rc_span = [0]  # largest clip position - start of a right-clipped read kept
+        i_next = i  # next window to finish
+        next_end = l_windows[l_order[i_next]][1]
         for algnmt in samfile.fetch(chrm_in_bam, span_start, span_end):
             r_beg = algnmt.reference_start
+            if r_beg >= next_end:
+                while i_next < j and l_windows[l_order[i_next]][1] <= r_beg:
+                    k_win = l_order[i_next]
+                    yield k_win, one_window(l_positions[k_win], l_windows[k_win][0],
+                                            l_windows[k_win][1])
+                    i_next += 1
+                if i_next < j:
+                    next_end = l_windows[l_order[i_next]][1]
+                    # drop the reads ending at or before the next window's start
+                    i_cut = l_windows[l_order[i_next]][0] - max_span[0]
+                    if len(cnt_b) > 4096 and cnt_b[2048] <= i_cut:
+                        n = bisect_right(cnt_b, i_cut)
+                        del cnt_b[:n]
+                        del cnt_e[:n]
+                        n = bisect_right(low_b, i_cut)
+                        del low_b[:n]
+                        del low_e[:n]
+                        n = bisect_right(lc_b, i_cut)
+                        del lc_b[:n]
+                        del lc[:n]
+                        n = bisect_right(rc_b, i_cut)
+                        del rc_b[:n]
+                        del rc[:n]
+                        n = bisect_right(d_b, i_cut)
+                        del d_b[:n]
+                        del d[:n]
+                else:
+                    next_end = NO_POS
+            # a mapped read's reference_end is None exactly when it has no cigar; an
+            # unmapped read or one without a cigar adds to nothing
             r_end = algnmt.reference_end
-            if r_end is None or r_end <= r_beg:
+            if r_end is None:
+                continue
+            if r_end <= r_beg:
                 r_end = r_beg + 1
-            # positions arrive sorted: a window ending at or before r_beg is complete
-            if any(w[1] <= r_beg for w in l_active):
-                l_keep = []
-                for w in l_active:
-                    if w[1] <= r_beg:
-                        yield w[2], w[3]
+            if r_end - r_beg > max_span[0]:
+                max_span[0] = r_end - r_beg
+            cnt_b.append(r_beg)
+            cnt_e.append(r_end)
+            mapq = algnmt.mapping_quality
+            if mapq < i_bkgrnd_mapq:
+                low_b.append(r_beg)
+                low_e.append(r_end)
+            if mapq < i_disc_mapq:
+                continue
+            flag = algnmt.flag
+            if flag & 0xD00:  # secondary (0x100), duplicate (0x400) or supplementary (0x800)
+                continue
+            l_cigar = algnmt.cigartuples
+            if l_cigar[0][0] == 4:  # left clipped, here ignore the hard clip
+                lc_b.append(r_beg)
+                lc.append([r_beg, r_end, algnmt, l_cigar[0][1], None])
+            if l_cigar[-1][0] == 4:  # right clipped
+                clip_pos = r_beg
+                for (type, lenth) in l_cigar[:-1]:
+                    if type == 4 or type == 5 or type == 1:  # (1 for insertion)
+                        continue
                     else:
-                        l_keep.append(w)
-                l_active = l_keep
-            while i_next < j and l_windows[l_order[i_next]][0] < r_end:
-                k = l_order[i_next]
-                l_active.append([l_windows[k][0], l_windows[k][1], k, []])
-                i_next += 1
-            for w in l_active:
-                if w[0] < r_end and r_beg < w[1]:
-                    w[3].append(algnmt)
-        for w in l_active:
-            yield w[2], w[3]
-        while i_next < j:  # windows no read reached
-            yield l_order[i_next], []
+                        clip_pos += lenth
+                rc_b.append(r_beg)
+                rc.append([clip_pos, r_beg, r_end, algnmt, l_cigar[-1][1], None])
+                if clip_pos - r_beg > rc_span[0]:
+                    rc_span[0] = clip_pos - r_beg
+            if flag & 0x8:  # mate unmapped
+                continue
+            tid = algnmt.next_reference_id
+            if tid < 0:
+                continue
+            mate_info = m_mate_info.get(tid)
+            if mate_info is None:
+                if tid not in m_chrm_id:
+                    continue
+                mate_chrm = m_chrm_id[tid]
+                mate_info = (mate_chrm, xchrm.is_decoy_contig_chrms(mate_chrm), chrm == mate_chrm)
+                m_mate_info[tid] = mate_info
+            if mate_info[1] == True:  # skip the decoy sequence and contigs
+                continue
+            mate_pos = algnmt.next_reference_start
+            if mate_info[2]:
+                # every window holding this read has its site within extnd + (end - start)
+                # of the read's start, so the mate is never farther than min_pair_dist
+                i_gap = mate_pos - r_beg
+                if i_gap < 0:
+                    i_gap = -i_gap
+                if i_gap + (r_end - r_beg) + extnd <= min_pair_dist:
+                    continue
+            d_b.append(r_beg)
+            d.append((r_end, mate_info[0], mate_pos, (flag & 0x10) != 0, mate_info[2]))
+        while i_next < j:
+            k_win = l_order[i_next]
+            yield k_win, one_window(l_positions[k_win], l_windows[k_win][0], l_windows[k_win][1])
             i_next += 1
         i = j
 
@@ -643,7 +880,6 @@ class XOrphanTransduction(XTransduction):
         b_with_chr = bam_info.is_chrm_contain_chr()
         chrm_in_bam = self._process_chrm_name(b_with_chr, chrm)
         xchrm = XChromosome()
-        m_mate_decoy = {}  # mate chromosome name -> xchrm.is_decoy_contig_chrms(name)
 
         i_min_copy_len = 225
         xannotation = self.prep_annotation_interval_tree(sf_rmsk, i_min_copy_len)
@@ -661,140 +897,19 @@ class XOrphanTransduction(XTransduction):
             end_pos = insertion_pos + extnd
             l_windows.append((start_pos, end_pos))
         m_site_rcd = {}
-        for i_site, l_site_reads in _iter_reads_per_window(samfile, chrm_in_bam, l_windows):
+        # Each site's counters and lists come from the reads of its window, each read
+        # decoded once however many windows hold it (_iter_novel_sibling_evidence).
+        xpolyA = PolyA()
+        for i_site, t_evidence in _iter_novel_sibling_evidence(samfile, chrm_in_bam, chrm, l_windows,
+                                                               l_positions, extnd, m_chrm_id, xchrm,
+                                                               xpolyA):
             insertion_pos = l_positions[i_site]
             i_max_ncov=global_values.MAX_COV_TIMES
-
-            m_ldisc={}
-            m_rdisc={}
-            n_l_rc=0
-            n_l_nrc=0
-            n_r_rc=0
-            n_r_nrc=0
-            min_pair_dist=global_values.MIN_ORPHAN_DISC_PAIR_INSERT_SIZE
+            (m_ldisc, m_rdisc, n_l_rc, n_l_nrc, n_r_rc, n_r_nrc,
+             n_lclip, n_rclip, n_lpolyA, n_lpolyT, n_rpolyA, n_rpolyT,
+             n_total_lreads, n_total_rreads, n_bkgrnd_low_mapq,
+             l_lclip_pos, l_rclip_pos, l_local_rc_disc_pos, l_local_nrc_disc_pos) = t_evidence
 ####
-            n_lclip=0 #total nubmer of left-clipped reads
-            n_rclip=0 #total number of right-clipped reads
-            n_lpolyA=0 #total nubmer of left-polyA reads
-            n_lpolyT=0
-            n_rpolyA=0 #total number of right-polyA reads
-            n_rpolyT=0
-            xpolyA = PolyA()
-            n_total_lreads=0
-            n_total_rreads=0
-            n_bkgrnd_low_mapq=0#number of background low mapping quality reads
-            i_offset = int(global_values.READ_LENGTH / 4)
-            l_lclip_pos=[]#save the left-clip position
-            l_rclip_pos=[]#save the right-clip position
-            l_local_rc_disc_pos=[]#save the local
-            l_local_nrc_disc_pos=[]
-            #here save the read ids into a file (will collect the reads and realigned to long reads assembly)
-            for algnmt in l_site_reads:  ##reads mapped to "chrm:start_pos-end_pos"
-                if algnmt.is_unmapped == True:  #unmapped
-                    continue
-                l_cigar = algnmt.cigartuples
-                if not l_cigar:  # wrong alignment
-                    continue
-####
-                map_pos = algnmt.reference_start
-                ##here need to skip the secondary and supplementary alignments?
-                if abs(map_pos-insertion_pos)<global_values.LOCAL_COV_WIN:
-                    if map_pos>=(insertion_pos-i_offset):
-                        n_total_rreads+=1
-                    else:
-                        n_total_lreads+=1
-
-                if algnmt.mapping_quality < global_values.MAX_BKGRND_LOW_MAPQ:
-                    if abs(map_pos - insertion_pos) < global_values.LOCAL_COV_WIN:
-                        n_bkgrnd_low_mapq+=1
-
-                if algnmt.mapping_quality < global_values.MINIMUM_DISC_MAPQ:
-                    continue
-                if algnmt.is_secondary or algnmt.is_supplementary:
-                    continue
-                if algnmt.is_duplicate == True:  ##duplciate
-                    continue
-                b_rc=False
-                if algnmt.is_reverse == True:
-                    b_rc=True
-####
-                # query_sequence is decoded only for a clip near the site, the one use of it
-                if l_cigar[0][0] == 4:  # left clipped, here ignore the hard clip
-                    if abs(map_pos-insertion_pos)<global_values.NEARBY_CLIP:
-                        n_lclip+=1
-                        clipped_seq = algnmt.query_sequence[:l_cigar[0][1]]
-                        s_polyA_chk=clipped_seq
-                        if len(clipped_seq)>global_values.CK_POLYA_SEQ_MAX:
-                            s_polyA_chk=clipped_seq[-1*global_values.CK_POLYA_SEQ_MAX:]
-                        b_polyAT, b_polya=xpolyA.is_consecutive_polyA_T_with_ori(s_polyA_chk)
-                        if b_polyAT==True:
-                            if b_polya==True:
-                                n_lpolyA+=1
-                            else:
-                                n_lpolyT+=1
-                        l_lclip_pos.append(map_pos)
-####
-                clip_pos=map_pos
-                if l_cigar[-1][0] == 4:  # right clipped
-                    for (type, lenth) in l_cigar[:-1]:
-                        if type == 4 or type == 5 or type == 1:  # (1 for insertion)
-                            continue
-                        else:
-                            clip_pos += lenth
-                    if abs(clip_pos-insertion_pos)<global_values.NEARBY_CLIP:#by default 50bp
-                        n_rclip+=1
-                        clipped_seq = algnmt.query_sequence[-1*l_cigar[-1][1]:]
-                        s_polyA_chk = clipped_seq
-                        if len(clipped_seq) > global_values.CK_POLYA_SEQ_MAX:
-                            s_polyA_chk = clipped_seq[:global_values.CK_POLYA_SEQ_MAX]
-                        b_polyAT, b_polya = xpolyA.is_consecutive_polyA_T_with_ori(s_polyA_chk)
-                        if b_polyAT == True:
-                            if b_polya == True:
-                                n_rpolyA += 1
-                            else:
-                                n_rpolyT += 1
-                        l_rclip_pos.append(clip_pos)
-####
-                if (algnmt.next_reference_id in m_chrm_id) and (algnmt.mate_is_unmapped == False) \
-                        and (algnmt.next_reference_id >= 0):
-                    mate_chrm = algnmt.next_reference_name
-                    #skip the decoy sequence and contigs
-                    b_mate_decoy = m_mate_decoy.get(mate_chrm)
-                    if b_mate_decoy is None:
-                        b_mate_decoy = xchrm.is_decoy_contig_chrms(mate_chrm)
-                        m_mate_decoy[mate_chrm] = b_mate_decoy
-                    if b_mate_decoy==True:
-                        continue
-
-                    mate_pos = algnmt.next_reference_start
-                    #first, discordant pair
-                    #second, one side dominant
-                    if (chrm != mate_chrm) or (chrm == mate_chrm and abs(mate_pos - insertion_pos) > min_pair_dist):
-                        if (map_pos<(insertion_pos-i_offset)):
-                            if mate_chrm not in m_ldisc:
-                                m_ldisc[mate_chrm]=[]
-                            m_ldisc[mate_chrm].append(mate_pos)
-
-                            if abs(map_pos-insertion_pos)<global_values.DFT_IS:#here is mean insert size
-                                if b_rc==True:
-                                    n_l_rc+=1
-                                    l_local_rc_disc_pos.append(map_pos)
-                                else:
-                                    n_l_nrc+=1
-                                    l_local_nrc_disc_pos.append(map_pos)
-                        else:
-                            if mate_chrm not in m_rdisc:
-                                m_rdisc[mate_chrm]=[]
-                            m_rdisc[mate_chrm].append(mate_pos)
-                            if abs(map_pos - insertion_pos) < global_values.DFT_IS:#
-                                if b_rc==True:
-                                    n_r_rc+=1
-                                    l_local_rc_disc_pos.append(map_pos)
-                                else:
-                                    n_r_nrc+=1
-                                    l_local_nrc_disc_pos.append(map_pos)
-####
-
             #make sure, one of the side form unique cluster (come from dominant chromosome)
             b_lclstr, s_lmchrm, i_lpos, nlspt = self._form_unique_cluster(m_ldisc, n_half_disc_cutoff,
                                                                           global_values.TRANSDCT_MULTI_SOURCE_MIN_RATIO,

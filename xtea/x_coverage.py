@@ -26,8 +26,14 @@ class ReadDepth(X_BasicInfo):
         search_win=record[0][2]
         focal_win=record[0][3]
 
-        mlcov={}#save the coverage of left bases
-        mrcov={}#save the coverage of right bases
+        # summed per-base coverage of each focal window: a read covering [map_pos, end) adds
+        # its overlap with the inclusive window [lo, hi], max(0, min(end, hi+1) - max(map_pos, lo))
+        il_sum = 0
+        ir_sum = 0
+        lfocal_start = insertion_pos - focal_win
+        lfocal_end1 = insertion_pos + 1
+        rfocal_start = insertion_pos + 1
+        rfocal_end1 = insertion_pos + focal_win + 1
 
         start_pos = insertion_pos - search_win
         if start_pos <= 0:
@@ -50,27 +56,19 @@ class ReadDepth(X_BasicInfo):
             map_pos = algnmt.reference_start #mapping position
             l_cigar = algnmt.cigar
             tmp_end_pos=self._get_map_end_pos(l_cigar, map_pos)
-            lfocal_start=insertion_pos-focal_win
-            lfocal_end=insertion_pos
-            rfocal_start=insertion_pos+1
-            rfocal_end=insertion_pos+focal_win
-            #print map_pos, tmp_end_pos, insertion_pos
-            for i in range(map_pos, tmp_end_pos):
-                if i>=lfocal_start and i<=lfocal_end:
-                    if i not in mlcov:
-                        mlcov[i]=1
-                    else:
-                        mlcov[i]+=1
-                if i>=rfocal_start and i<=rfocal_end:
-                    if i not in mrcov:
-                        mrcov[i]=1
-                    else:
-                        mrcov[i]+=1
+            n = (tmp_end_pos if tmp_end_pos < lfocal_end1 else lfocal_end1) - \
+                (map_pos if map_pos > lfocal_start else lfocal_start)
+            if n > 0:
+                il_sum += n
+            n = (tmp_end_pos if tmp_end_pos < rfocal_end1 else rfocal_end1) - \
+                (map_pos if map_pos > rfocal_start else rfocal_start)
+            if n > 0:
+                ir_sum += n
         samfile.close()
 
         #calc the coverage
-        flcov=self.__calc_coverage(mlcov, focal_win)
-        frcov=self.__calc_coverage(mrcov, focal_win)
+        flcov=float(il_sum)/float(focal_win)
+        frcov=float(ir_sum)/float(focal_win)
 
         return (chrm, insertion_pos, flcov, frcov)
 
@@ -125,10 +123,20 @@ class ReadDepth(X_BasicInfo):
         focal_win = record[0][3]
         focal_win2=record[0][4]
 
-        mlcov = {}  # save the coverage of left bases
-        mrcov = {}  # save the coverage of right bases
-        mlcov2 = {}  # save the coverage of left bases
-        mrcov2 = {} # save the coverage of right bases
+        # summed per-base coverage of each focal window: a read covering [map_pos, end) adds
+        # its overlap with the inclusive window [lo, hi], max(0, min(end, hi+1) - max(map_pos, lo))
+        il_sum = 0
+        ir_sum = 0
+        il_sum2 = 0
+        ir_sum2 = 0
+        lfocal_start = insertion_pos - focal_win
+        lfocal_end1 = insertion_pos + 1
+        rfocal_start = insertion_pos + 1
+        rfocal_end1 = insertion_pos + focal_win + 1
+        lfocal_start2 = insertion_pos - focal_win2
+        lfocal_end21 = insertion_pos + 1
+        rfocal_start2 = insertion_pos + 1
+        rfocal_end21 = insertion_pos + focal_win2 + 1
         start_pos = insertion_pos - search_win
         if start_pos <= 0:
             start_pos = 1
@@ -151,46 +159,30 @@ class ReadDepth(X_BasicInfo):
             map_pos = algnmt.reference_start  ##mapping position
             l_cigar = algnmt.cigar
             tmp_end_pos = self._get_map_end_pos(l_cigar, map_pos)
-            lfocal_start = insertion_pos - focal_win
-            lfocal_end = insertion_pos
-            rfocal_start = insertion_pos + 1
-            rfocal_end = insertion_pos + focal_win
-
-            lfocal_start2 = insertion_pos - focal_win2
-            lfocal_end2 = insertion_pos
-            rfocal_start2 = insertion_pos + 1
-            rfocal_end2 = insertion_pos + focal_win2
-            # print map_pos, tmp_end_pos, insertion_pos
-            for i in range(map_pos, tmp_end_pos):
-                if i >= lfocal_start and i <= lfocal_end:
-                    if i not in mlcov:
-                        mlcov[i] = 1
-                    else:
-                        mlcov[i] += 1
-                if i >= rfocal_start and i <= rfocal_end:
-                    if i not in mrcov:
-                        mrcov[i] = 1
-                    else:
-                        mrcov[i] += 1
-
-                if i >= lfocal_start2 and i <= lfocal_end2:
-                    if i not in mlcov2:
-                        mlcov2[i] = 1
-                    else:
-                        mlcov2[i] += 1
-                if i >= rfocal_start2 and i <= rfocal_end2:
-                    if i not in mrcov2:
-                        mrcov2[i] = 1
-                    else:
-                        mrcov2[i] += 1
+            n = (tmp_end_pos if tmp_end_pos < lfocal_end1 else lfocal_end1) - \
+                (map_pos if map_pos > lfocal_start else lfocal_start)
+            if n > 0:
+                il_sum += n
+            n = (tmp_end_pos if tmp_end_pos < rfocal_end1 else rfocal_end1) - \
+                (map_pos if map_pos > rfocal_start else rfocal_start)
+            if n > 0:
+                ir_sum += n
+            n = (tmp_end_pos if tmp_end_pos < lfocal_end21 else lfocal_end21) - \
+                (map_pos if map_pos > lfocal_start2 else lfocal_start2)
+            if n > 0:
+                il_sum2 += n
+            n = (tmp_end_pos if tmp_end_pos < rfocal_end21 else rfocal_end21) - \
+                (map_pos if map_pos > rfocal_start2 else rfocal_start2)
+            if n > 0:
+                ir_sum2 += n
         samfile.close()
 
         # calc the coverage
-        flcov = self.__calc_coverage(mlcov, focal_win)
-        frcov = self.__calc_coverage(mrcov, focal_win)
+        flcov = float(il_sum) / float(focal_win)
+        frcov = float(ir_sum) / float(focal_win)
 
-        flcov2 = self.__calc_coverage(mlcov2, focal_win2)
-        frcov2 = self.__calc_coverage(mrcov2, focal_win2)
+        flcov2 = float(il_sum2) / float(focal_win2)
+        frcov2 = float(ir_sum2) / float(focal_win2)
 
         return (chrm, insertion_pos, flcov, frcov, flcov2, frcov2)
 

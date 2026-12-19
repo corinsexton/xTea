@@ -301,3 +301,88 @@ def test_bad_bed_exits_2(xtea2_scan_bin, cns, tmp_path):
     r = _run(xtea2_scan_bin, ["--bam", bam, "--clip-sites", tmp_path / "s",
                               "--l1-bed", tmp_path / "missing.bed"], check=False)
     assert r.returncode == 2
+
+
+# ------------------------------------------- RepeatMasker .out instead of a BED
+
+RMSK_HEADER = (
+    "   SW   perc perc perc  query     position in query    matching  repeat     position in repeat\n"
+    "score   div. del. ins.  sequence  begin  end  (left)   repeat    class/family begin end (left) ID\n"
+    "\n"
+)
+
+
+def _rmsk_row(chrom, start, end):
+    return "  239  29.4  1.9  1.0  %s  %s  %s  (0)  +  AluY  SINE/Alu  1  300  (0)  1\n" % (
+        chrom, start, end)
+
+
+def _scan_rmsk(scan_bin, bam, cns, tmp_path, text, extnd, fam="alu"):
+    p = tmp_path / "rep.out"
+    p.write_text(text)
+    return _scan_realign(scan_bin, bam, cns, tmp_path,
+                         extra=["--%s-rmsk" % fam, p, "--%s-rmsk-extnd" % fam, str(extnd)])
+
+
+def test_rmsk_interval_is_start_minus_extnd_to_end_plus_extnd(xtea2_scan_bin, cns, tmp_path):
+    """A .out row chr2 110-141 with extnd 10 covers 0-based [100, 151): it holds the mate at 150
+    (r1, r3) but not at 400 (r2), the same as BED chr2 [100,151); header lines are skipped."""
+    bam = _clip_bam(tmp_path / "c.bam")
+    out = _scan_rmsk(xtea2_scan_bin, bam, cns, tmp_path, RMSK_HEADER + _rmsk_row("chr2", 110, 141), 10)
+    assert _rows(out) == [("chr1", 1000, "ALU", 2, 0, 1), ("chr1", 2060, "LINE1", 0, 1, 1)]
+
+
+def test_rmsk_interval_end_is_end_plus_extnd_exclusive(xtea2_scan_bin, cns, tmp_path):
+    """chr2 110-140 with extnd 10 ends at 0-based 150 exclusive, so the mate at 150 is outside;
+    chr2 161-300 with extnd 10 starts at 151, also outside."""
+    bam = _clip_bam(tmp_path / "c.bam")
+    out = _scan_rmsk(xtea2_scan_bin, bam, cns, tmp_path,
+                     _rmsk_row("chr2", 110, 140) + _rmsk_row("chr2", 161, 300), 10, fam="l1")
+    assert [r[5] for r in _rows(out)] == [0, 0]
+
+
+def test_rmsk_start_clamps_at_zero(xtea2_scan_bin, cns, tmp_path):
+    """chr2 5-141 with extnd 500 clamps the start to 0 and reaches 640: both mates (150, 400) are in."""
+    bam = _clip_bam(tmp_path / "c.bam")
+    out = _scan_rmsk(xtea2_scan_bin, bam, cns, tmp_path, _rmsk_row("chr2", 5, 141), 500, fam="sva")
+    assert _rows(out) == [("chr1", 1000, "ALU", 2, 0, 2), ("chr1", 2060, "LINE1", 0, 1, 1)]
+
+
+def test_rmsk_skips_hash_chrom_and_short_or_non_integer_rows(xtea2_scan_bin, cns, tmp_path):
+    """Rows whose chrom starts with '#', rows with fewer than 7 fields and rows with a non-integer
+    begin or end add no interval, so matein stays 0."""
+    bam = _clip_bam(tmp_path / "c.bam")
+    text = (_rmsk_row("#chr2", 110, 141)
+            + "1 2 3 4 chr2 110\n"
+            + _rmsk_row("chr2", "110x", 141)
+            + _rmsk_row("chr2", 110, "1.41e2"))
+    out = _scan_rmsk(xtea2_scan_bin, bam, cns, tmp_path, text, 10)
+    assert [r[5] for r in _rows(out)] == [0, 0]
+
+
+def test_rmsk_matches_scan_adapter_out_to_bed(xtea2_scan_bin, cns, tmp_path):
+    """The in-binary .out reader and the Python converter scan_adapter.out_to_bed (fed to --alu-bed)
+    give the same realign table for the same .out and extnd."""
+    from xtea.scan_adapter import out_to_bed
+    bam = _clip_bam(tmp_path / "c.bam")
+    text = RMSK_HEADER + _rmsk_row("chr2", 5, 141) + _rmsk_row("chr2", 395, 396) + _rmsk_row("chr1", 10, 20)
+    a = open(_scan_rmsk(xtea2_scan_bin, bam, cns, tmp_path, text, 3)).read()
+    bed = tmp_path / "conv.bed"
+    out_to_bed(str(tmp_path / "rep.out"), str(bed), 3)
+    b = open(_scan_realign(xtea2_scan_bin, bam, cns, tmp_path,
+                           beds=[("--alu-bed", bed.read_text())])).read()
+    assert a == b and a.count("\n") == 2
+
+
+def test_rmsk_and_bed_for_one_family_exits_2(xtea2_scan_bin, cns, tmp_path):
+    """Giving one family both --alu-bed and --alu-rmsk is an error (exit 2); a missing .out exits 2."""
+    bam = _clip_bam(tmp_path / "c.bam")
+    (tmp_path / "r.out").write_text(_rmsk_row("chr2", 110, 141))
+    (tmp_path / "r.bed").write_text("chr2\t100\t151\n")
+    r = _run(xtea2_scan_bin, ["--bam", bam, "--clip-sites", tmp_path / "s",
+                              "--alu-bed", tmp_path / "r.bed", "--alu-rmsk", tmp_path / "r.out"],
+             check=False)
+    assert r.returncode == 2
+    r = _run(xtea2_scan_bin, ["--bam", bam, "--clip-sites", tmp_path / "s2",
+                              "--alu-rmsk", tmp_path / "missing.out"], check=False)
+    assert r.returncode == 2

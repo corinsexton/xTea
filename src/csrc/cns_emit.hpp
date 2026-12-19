@@ -19,6 +19,7 @@
 // fan afterwards). It is deleted; see the note where it was, near the bottom of this file.
 
 #pragma once
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include <future>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 
@@ -507,18 +509,61 @@ inline size_t cns_chunk_count(size_t n_regions, int nthreads) {
 // pieces so that it is not one indivisible piece of work.
 constexpr long kCnsMaxRegionSpan = 250000;
 
-// Run body(c) for every chunk c in [0, nchunks) on nthreads threads, each claiming chunks in turn.
-// make_state() is called once per thread (an open BAM handle); body gets that state.
+// Per-reader BGZF block cache.  Every region query starts at its 16 kb BAI linear-index offset,
+// so a short window re-reads (and re-inflates) blocks that the previous, nearby window on the
+// same reader already inflated.  The cache keeps inflated blocks keyed by file offset, so a
+// re-read is a copy; the records returned are the same bytes, only the inflate is skipped.
+// Sized to hold the lead-in plus one window at high depth, as for the transduction gather.
+constexpr int kCnsBgzfCacheBytes = 64 << 20;
+
+// Hands out chunk indices so that each thread walks neighbouring chunks, and so neighbouring
+// regions, in order: neighbouring windows share BGZF blocks (see kCnsBgzfCacheBytes), which only
+// a thread's own reader can reuse.  Thread t starts on its own contiguous run of chunks
+// [n*t/T, n*(t+1)/T) and claims them front to back; a thread whose run is empty takes the back
+// half of the largest remaining run, so the load still evens out at the end.  Which thread runs
+// which chunk does not affect the result: chunk outputs are merged in chunk order.
+class CnsChunkQueue {
+public:
+    CnsChunkQueue(size_t nchunks, int nthreads) : run_(std::max(1, nthreads)) {
+        const size_t T = run_.size();
+        for (size_t t = 0; t < T; ++t) run_[t] = {nchunks * t / T, nchunks * (t + 1) / T};
+    }
+    // The next chunk for thread t, or false when every chunk has been claimed.
+    bool next(int t, size_t& c) {
+        std::lock_guard<std::mutex> lk(m_);
+        auto& r = run_[(size_t)t];
+        if (r.first >= r.second) {
+            size_t v = run_.size(), best = 0;
+            for (size_t i = 0; i < run_.size(); ++i) {
+                const size_t len = run_[i].second - run_[i].first;
+                if (len > best) { best = len; v = i; }
+            }
+            if (v == run_.size()) return false;
+            const size_t mid = run_[v].first + best / 2;
+            r = {mid, run_[v].second};
+            run_[v].second = mid;
+        }
+        c = r.first++;
+        return true;
+    }
+private:
+    std::mutex m_;
+    std::vector<std::pair<size_t, size_t>> run_;
+};
+
+// Run body(c) for every chunk c in [0, nchunks) on nthreads threads, each claiming chunks from a
+// CnsChunkQueue. make_state() is called once per thread (an open BAM handle); body gets that state.
 template <class MakeState, class Body>
 inline void cns_run_chunks(int nthreads, size_t nchunks, MakeState make_state, Body body) {
-    std::atomic<size_t> next_chunk{0};
-    auto worker = [&]() {
+    nthreads = std::max(1, nthreads);
+    CnsChunkQueue queue(nchunks, nthreads);
+    auto worker = [&](int t) {
         auto st = make_state();
-        for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) body(*st, c);
+        for (size_t c; queue.next(t, c); ) body(*st, c);
     };
     std::vector<std::thread> th;
-    for (int t = 1; t < nthreads; ++t) th.emplace_back(worker);
-    worker();
+    for (int t = 1; t < nthreads; ++t) th.emplace_back(worker, t);
+    worker(0);
     for (auto& t : th) t.join();
 }
 
@@ -532,6 +577,7 @@ struct CnsBamReader {
         fp = sam_open(bam.c_str(), "r");
         if (!fp) return;
         if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
+        hts_set_cache_size(fp, kCnsBgzfCacheBytes);
         hdr = sam_hdr_read(fp);
         if (!hdr) return;
         idx = sam_index_load(fp, bam.c_str());
@@ -547,6 +593,46 @@ struct CnsBamReader {
     }
     CnsBamReader(const CnsBamReader&) = delete;
     CnsBamReader& operator=(const CnsBamReader&) = delete;
+};
+
+// A prefilter for the cns mate gather's name lookup.  The mate pass reads every record in the
+// merged mate regions, and at high depth most of them are not wanted mates; building the
+// (file tag + qname, is_read1) key costs a heap allocation, and the ordered anchors map a
+// string-compare search, before the record can be rejected.  This open-addressing set holds a
+// 64-bit FNV-1a hash of (qname, is_read1) for every anchor key of the current file, so a record
+// whose hash is absent cannot be a wanted mate and is skipped without building the key.  A hash
+// collision only lets a record through to the exact map lookup: the set can reject but never
+// admit, so the output is the same as looking every record up.
+inline uint64_t cns_fnv1a_mix(uint64_t h, const char* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) { h ^= (unsigned char)p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+inline uint64_t cns_mate_key_hash(const char* qname, size_t n, int is_r1) {
+    uint64_t h = cns_fnv1a_mix(14695981039346656037ULL, qname, n);
+    const char tail = (char)('0' + is_r1);
+    return cns_fnv1a_mix(h, &tail, 1) | 1;      // 0 marks an empty slot
+}
+struct CnsMateKeyFilter {
+    std::vector<uint64_t> slots;
+    uint64_t mask = 0;
+    explicit CnsMateKeyFilter(size_t n) {
+        size_t cap = 16;
+        while (cap < 2 * n) cap <<= 1;
+        slots.assign(cap, 0);
+        mask = cap - 1;
+    }
+    void insert(uint64_t h) {
+        for (uint64_t i = (h ^ (h >> 29)) & mask; ; i = (i + 1) & mask) {
+            if (slots[i] == h) return;
+            if (slots[i] == 0) { slots[i] = h; return; }
+        }
+    }
+    bool may_contain(uint64_t h) const {
+        for (uint64_t i = (h ^ (h >> 29)) & mask; ; i = (i + 1) & mask) {
+            if (slots[i] == h) return true;
+            if (slots[i] == 0) return false;
+        }
+    }
 };
 
 inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::string& reference,
@@ -626,9 +712,16 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
     // resolves anchors that file N's collection created. The tag is stripped when the disc FASTA
     // is written, so emitted records are byte-identical to a single-file run.
     std::map<std::pair<std::string,int>, std::string> mate_seq;
+    // Phase timings for the stderr summary line (collect, mate gather, per-type fan + bwa).
+    using cns_clock = std::chrono::steady_clock;
+    auto cns_secs = [](cns_clock::time_point a, cns_clock::time_point b) {
+        return std::chrono::duration<double>(b - a).count();
+    };
+    double t_collect = 0, t_mate = 0;
     for (size_t bi = 0; bi < bams.size(); ++bi) {
     const std::string ftag = std::to_string(bi) + ":";
 
+    const auto t_p1 = cns_clock::now();
     // ---- Phase 1: collect clips + disc anchors from the candidate windows, in parallel ----
     //
     // Per-thread accumulators merged after, so nothing is locked on the hot path. Each thread
@@ -777,6 +870,8 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
         }
     }
 
+    const auto t_p2 = cns_clock::now();
+    t_collect += cns_secs(t_p1, t_p2);
     // ---- Phase 2: gather each needed mate's PRIMARY seq, by POSITION, in parallel ----
     //
     // Disc mates are scattered genome-wide, so this half does NOT become sparse just because
@@ -786,8 +881,15 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
     // across threads. Same shape, without the fork or the per-bin temp files.
     {
         std::map<std::string, std::vector<long>> want;
+        size_t n_keys = 0;
+        for (const auto& kv : anchors)
+            if (kv.first.first.compare(0, ftag.size(), ftag) == 0) ++n_keys;
+        CnsMateKeyFilter key_filter(n_keys);
         for (const auto& kv : anchors) {
             if (kv.first.first.compare(0, ftag.size(), ftag) != 0) continue;
+            key_filter.insert(cns_mate_key_hash(kv.first.first.data() + ftag.size(),
+                                                kv.first.first.size() - ftag.size(),
+                                                kv.first.second));
             for (const auto& o : kv.second)
                 if (o.mate_pos >= 0) want[o.mate_chrm].push_back(o.mate_pos);
         }
@@ -828,7 +930,11 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
                         const bam1_t* r = b;
                         if (r->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY)) continue;
                         const int is_r1 = (r->core.flag & BAM_FREAD1) ? 1 : 0;
-                        std::pair<std::string,int> key{ftag + bam_get_qname(r), is_r1};
+                        // the same bytes the key below takes: the qname as a C string
+                        const char* qn = bam_get_qname(r);
+                        if (!key_filter.may_contain(cns_mate_key_hash(qn, std::strlen(qn), is_r1)))
+                            continue;
+                        std::pair<std::string,int> key{ftag + qn, is_r1};
                         auto ait = anchors.find(key);
                         if (ait == anchors.end() || local.count(key)) continue;
                         const char* rchrom = sam_hdr_tid2name(hdr, r->core.tid);
@@ -847,7 +953,9 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
         // independent regardless: there is exactly one primary alignment per (qname, is_read1).
         for (auto& local : mparts) for (auto& kv : local) mate_seq.emplace(kv.first, std::move(kv.second));
     }
+    t_mate += cns_secs(t_p2, cns_clock::now());
     }   // end per-input-file loop
+    const auto t_emit = cns_clock::now();
 
     const std::string tstr = std::to_string(bwa_threads);
 
@@ -974,6 +1082,8 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
             }
         }
     }
+    std::fprintf(stderr, "[cns-emit] collect %.1fs, mate-gather %.1fs, emit %.1fs\n",
+                 t_collect, t_mate, cns_secs(t_emit, cns_clock::now()));
     return true;
 }
 
