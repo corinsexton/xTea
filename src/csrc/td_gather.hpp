@@ -87,6 +87,7 @@
 #include <algorithm>
 #include <atomic>
 #include <future>
+#include <mutex>
 #include <unistd.h>
 
 #include "htslib/sam.h"
@@ -310,6 +311,15 @@ inline std::vector<FetchRegion> split_long_regions(std::vector<FetchRegion> in) 
     return out;
 }
 
+// Per-reader BGZF block cache.  Every region query starts at its 16 kb BAI linear-index offset,
+// so a short window re-reads (and re-inflates) blocks that the previous, nearby window already
+// inflated.  The cache keeps inflated blocks keyed by file offset, so a re-read is a copy; the
+// records returned are the same bytes, only the inflate is skipped.  Sized to hold the lead-in
+// plus one window at high depth (a 16 kb lead-in is a few hundred 64 kB blocks at ~500x): on a
+// ~466x BAM at 8 threads the gather's CPU time fell with the cache up to 64 MB and no further
+// at 128 MB.  Lower depth needs fewer blocks per window, so this covers it too.
+constexpr int kTdBgzfCacheBytes = 64 << 20;
+
 // One open BAM (file, header, index, record buffer) per worker thread, reused for every chunk of
 // regions the thread claims, so the index is loaded once per thread rather than once per chunk.
 struct TdBamReader {
@@ -321,6 +331,7 @@ struct TdBamReader {
         fp = sam_open(bam.c_str(), "r");
         if (!fp) return;
         if (!reference.empty()) hts_set_fai_filename(fp, reference.c_str());
+        hts_set_cache_size(fp, kTdBgzfCacheBytes);
         hdr = sam_hdr_read(fp);
         if (!hdr) return;
         idx = sam_index_load(fp, bam.c_str());
@@ -339,8 +350,8 @@ struct TdBamReader {
 };
 
 // Region chunks handed to worker threads on demand.  The plan is cut into contiguous chunks of
-// nearly equal region count, more chunks than threads, and each thread takes the next unclaimed
-// chunk when it finishes one.  Windows differ widely in depth and read count, so equal static
+// nearly equal region count, more chunks than threads, and each thread claims another chunk
+// (TdChunkQueue) when it finishes one.  Windows differ widely in depth and read count, so equal static
 // blocks left threads idle at the end of a pass; claiming small chunks evens the load.  Each
 // chunk keeps its own output, and outputs are merged in chunk order, which is plan order, so the
 // result does not depend on which thread ran which chunk.  Chunks are small (a few regions each,
@@ -353,6 +364,41 @@ constexpr size_t kTdChunksPerThread = 256;
 inline size_t td_chunk_count(size_t n_regions, int nthreads) {
     return std::max<size_t>(1, std::min(n_regions, (size_t)nthreads * kTdChunksPerThread));
 }
+
+// Hands out chunk indices so that each thread walks neighbouring chunks, and so neighbouring
+// regions, in order: neighbouring windows share BGZF blocks (see kTdBgzfCacheBytes), which only
+// a thread's own reader can reuse.  Thread t starts on its own contiguous run of chunks
+// [n*t/T, n*(t+1)/T) and claims them front to back; a thread whose run is empty takes the back
+// half of the largest remaining run, so the load still evens out at the end.  Which thread runs
+// which chunk does not affect the result: chunk outputs are merged in chunk order.
+class TdChunkQueue {
+public:
+    TdChunkQueue(size_t nchunks, int nthreads) : run_(std::max(1, nthreads)) {
+        const size_t T = run_.size();
+        for (size_t t = 0; t < T; ++t) run_[t] = {nchunks * t / T, nchunks * (t + 1) / T};
+    }
+    // The next chunk for thread t, or false when every chunk has been claimed.
+    bool next(int t, size_t& c) {
+        std::lock_guard<std::mutex> lk(m_);
+        auto& r = run_[(size_t)t];
+        if (r.first >= r.second) {
+            size_t v = run_.size(), best = 0;
+            for (size_t i = 0; i < run_.size(); ++i) {
+                const size_t len = run_[i].second - run_[i].first;
+                if (len > best) { best = len; v = i; }
+            }
+            if (v == run_.size()) return false;
+            const size_t mid = run_[v].first + best / 2;
+            r = {mid, run_[v].second};
+            run_[v].second = mid;
+        }
+        c = r.first++;
+        return true;
+    }
+private:
+    std::mutex m_;
+    std::vector<std::pair<size_t, size_t>> run_;
+};
 
 // One chunk [lo, hi) of the fetch plan.  This is collect_clipped_disc_reads_by_region
 // (x_clip_disc_filter.py:80) read for read, including its control flow: a gate failure on either
@@ -693,13 +739,13 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
             const int nthreads = std::max(1, std::min<int>(threads, (int)std::max<size_t>(fetch.size(), 1)));
             const size_t nchunks = td_chunk_count(fetch.size(), nthreads);
             std::vector<std::map<std::string, ChromEvents>> chunk_ev(nchunks);
-            std::atomic<size_t> next_chunk{0};
+            TdChunkQueue queue(nchunks, nthreads);
             std::vector<std::future<bool>> futs;
             for (int ti = 0; ti < nthreads; ++ti) {
-                futs.push_back(std::async(std::launch::async, [&]() {
+                futs.push_back(std::async(std::launch::async, [&, ti]() {
                     TdBamReader rd(bams[bi], reference);
                     if (!rd.ok()) return false;
-                    for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) {
+                    for (size_t c; queue.next(ti, c); ) {
                         const size_t lo = fetch.size() * c / nchunks;
                         const size_t hi = fetch.size() * (c + 1) / nchunks;
                         if (!collect_stripe(rd, fetch, lo, hi, max_extnd, uni, chunk_ev[c])) return false;
@@ -812,10 +858,10 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
             // written[ei][c] marks the part files this call created; only those are read back, so
             // a stale file left under a part name by an earlier run is never concatenated.
             std::vector<std::vector<char>> written(entries.size(), std::vector<char>(nchunks, 0));
-            std::atomic<size_t> next_chunk{0};
+            TdChunkQueue queue(nchunks, nthreads);
             std::vector<std::future<bool>> futs;
             for (int ti = 0; ti < nthreads && !mreg.empty(); ++ti) {
-                futs.push_back(std::async(std::launch::async, [&]() {
+                futs.push_back(std::async(std::launch::async, [&, ti]() {
                     TdBamReader rd(bams[bi], reference);
                     if (!rd.ok()) return false;
                     samFile* fp = rd.fp;
@@ -826,7 +872,7 @@ inline bool run_td_gather_multi(const std::vector<std::string>& bams, const std:
                     auto close_all = [&]() {
                         for (FILE*& f : out) if (f) { std::fclose(f); f = nullptr; }
                     };
-                    for (size_t c; (c = next_chunk.fetch_add(1)) < nchunks; ) {
+                    for (size_t c; queue.next(ti, c); ) {
                         const size_t lo = mreg.size() * c / nchunks;
                         const size_t hi = mreg.size() * (c + 1) / nchunks;
                         for (size_t ri = lo; ri < hi; ++ri) {
