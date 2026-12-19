@@ -19,6 +19,7 @@
 // fan afterwards). It is deleted; see the note where it was, near the bottom of this file.
 
 #pragma once
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -594,6 +595,46 @@ struct CnsBamReader {
     CnsBamReader& operator=(const CnsBamReader&) = delete;
 };
 
+// A prefilter for the cns mate gather's name lookup.  The mate pass reads every record in the
+// merged mate regions, and at high depth most of them are not wanted mates; building the
+// (file tag + qname, is_read1) key costs a heap allocation, and the ordered anchors map a
+// string-compare search, before the record can be rejected.  This open-addressing set holds a
+// 64-bit FNV-1a hash of (qname, is_read1) for every anchor key of the current file, so a record
+// whose hash is absent cannot be a wanted mate and is skipped without building the key.  A hash
+// collision only lets a record through to the exact map lookup: the set can reject but never
+// admit, so the output is the same as looking every record up.
+inline uint64_t cns_fnv1a_mix(uint64_t h, const char* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) { h ^= (unsigned char)p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+inline uint64_t cns_mate_key_hash(const char* qname, size_t n, int is_r1) {
+    uint64_t h = cns_fnv1a_mix(14695981039346656037ULL, qname, n);
+    const char tail = (char)('0' + is_r1);
+    return cns_fnv1a_mix(h, &tail, 1) | 1;      // 0 marks an empty slot
+}
+struct CnsMateKeyFilter {
+    std::vector<uint64_t> slots;
+    uint64_t mask = 0;
+    explicit CnsMateKeyFilter(size_t n) {
+        size_t cap = 16;
+        while (cap < 2 * n) cap <<= 1;
+        slots.assign(cap, 0);
+        mask = cap - 1;
+    }
+    void insert(uint64_t h) {
+        for (uint64_t i = (h ^ (h >> 29)) & mask; ; i = (i + 1) & mask) {
+            if (slots[i] == h) return;
+            if (slots[i] == 0) { slots[i] = h; return; }
+        }
+    }
+    bool may_contain(uint64_t h) const {
+        for (uint64_t i = (h ^ (h >> 29)) & mask; ; i = (i + 1) & mask) {
+            if (slots[i] == h) return true;
+            if (slots[i] == 0) return false;
+        }
+    }
+};
+
 inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::string& reference,
                            std::vector<CnsTypeJob>& jobs, long extnd, int sample_id,
                            const std::string& bwa_bin, int bwa_threads,
@@ -840,8 +881,15 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
     // across threads. Same shape, without the fork or the per-bin temp files.
     {
         std::map<std::string, std::vector<long>> want;
+        size_t n_keys = 0;
+        for (const auto& kv : anchors)
+            if (kv.first.first.compare(0, ftag.size(), ftag) == 0) ++n_keys;
+        CnsMateKeyFilter key_filter(n_keys);
         for (const auto& kv : anchors) {
             if (kv.first.first.compare(0, ftag.size(), ftag) != 0) continue;
+            key_filter.insert(cns_mate_key_hash(kv.first.first.data() + ftag.size(),
+                                                kv.first.first.size() - ftag.size(),
+                                                kv.first.second));
             for (const auto& o : kv.second)
                 if (o.mate_pos >= 0) want[o.mate_chrm].push_back(o.mate_pos);
         }
@@ -882,7 +930,11 @@ inline bool emit_cns_multi(const std::vector<std::string>& bams, const std::stri
                         const bam1_t* r = b;
                         if (r->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY)) continue;
                         const int is_r1 = (r->core.flag & BAM_FREAD1) ? 1 : 0;
-                        std::pair<std::string,int> key{ftag + bam_get_qname(r), is_r1};
+                        // the same bytes the key below takes: the qname as a C string
+                        const char* qn = bam_get_qname(r);
+                        if (!key_filter.may_contain(cns_mate_key_hash(qn, std::strlen(qn), is_r1)))
+                            continue;
+                        std::pair<std::string,int> key{ftag + qn, is_r1};
                         auto ait = anchors.find(key);
                         if (ait == anchors.end() || local.count(key)) continue;
                         const char* rchrom = sam_hdr_tid2name(hdr, r->core.tid);
