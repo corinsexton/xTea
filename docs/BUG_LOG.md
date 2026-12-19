@@ -15,6 +15,10 @@ view them with `git show master:<path>`.
 
 Newest first.
 
+- **2026-12-19: v2.0.3** released (tag `v2.0.3`): since v2.0.2, B19-B22 fixed, the ~20x germline
+  speedups and the ~3x `--mosaic` speedups from the auto-optimize searches (calls unchanged), unit tests
+  for the hot paths, and the mosaic accuracy fixes (P1 TD AF floor off under somatic, P3 L1 in-repeat
+  veto off, weak-Alu and clip-quality filters, Alu/SVA tie-break).
 - **2026-12-14** (branch `b20-b22-latent-bugs`): B20-B22 fixed, three latent bugs found by the
   auto-optimize unit-test pass. None changes a Linux run's calls: B20 is in an uncalled method,
   B21 changes only a side file, B22 affects only the spawn start method (macOS).
