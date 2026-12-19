@@ -17,10 +17,10 @@ comma   := ,
 #       CPPFLAGS=-I/opt/libdeflate/include LDFLAGS="-L/opt/libdeflate/lib -Wl,-rpath,/opt/libdeflate/lib"
 #   make && make install
 #   make -C src/csrc HTS_PREFIX=/opt/htslib-deflate
-# The pkg-config htslib is also used when $(HTS_PREFIX)/lib/pkgconfig/htslib.pc does not exist,
-# so the default below is a no-op on any machine that lacks that install (the zlib build is the
-# fallback); pass HTS_PREFIX= on the command line to force the pkg-config htslib.
-HTS_PREFIX ?= /n/data1/hms/dbmi/park/corinne/auto-optimize/2026-12-11-xtea2/autooptimize/deps/htslib-1.22-libdeflate
+# The pkg-config htslib is also used when $(HTS_PREFIX)/lib/pkgconfig/htslib.pc does not exist.
+# On O2 the libdeflate build lives at
+#   /n/data1/hms/dbmi/park/corinne/auto-optimize/2026-12-11-xtea2/autooptimize/deps/htslib-1.22-libdeflate
+HTS_PREFIX ?=
 HTS_PC_DIR := $(if $(HTS_PREFIX),$(wildcard $(HTS_PREFIX)/lib/pkgconfig/htslib.pc),)
 ifneq ($(HTS_PC_DIR),)
 PKG := PKG_CONFIG_PATH=$(HTS_PREFIX)/lib/pkgconfig $(PKG)
